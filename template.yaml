@@ -1,0 +1,305 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Ripple event recovery API, planner, durable event store and Amplify Hosting
+
+Parameters:
+  BedrockModelId:
+    Type: String
+    Default: amazon.nova-lite-v1:0
+    Description: A regional Bedrock foundation model ID that supports Converse
+    AllowedPattern: '[a-zA-Z0-9.:_-]+'
+  WebOrigin:
+    Type: String
+    Default: ''
+    Description: Optional HTTPS origin for an alternate frontend, without a path or trailing slash
+    AllowedPattern: '^(https://[a-zA-Z0-9.-]+(:[0-9]+)?|http://localhost:[0-9]+)?$'
+  WeatherSchedule:
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: Whether to fetch forecasts from Open-Meteo every 30 minutes
+
+Conditions:
+  UseWebOrigin: !Not [!Equals [!Ref WebOrigin, '']]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [x86_64]
+    MemorySize: 512
+    Environment:
+      Variables:
+        RIPPLE_MODE: aws
+
+Resources:
+  Hosting:
+    Type: AWS::Amplify::App
+    Properties:
+      Name: !Sub '${AWS::StackName}-web'
+      Platform: WEB
+      CustomHeaders: |
+        customHeaders:
+          - pattern: '**/*'
+            headers:
+              - key: 'Referrer-Policy'
+                value: 'no-referrer'
+              - key: 'X-Content-Type-Options'
+                value: 'nosniff'
+              - key: 'X-Frame-Options'
+                value: 'DENY'
+
+  MainBranch:
+    Type: AWS::Amplify::Branch
+    Properties:
+      AppId: !GetAtt Hosting.AppId
+      BranchName: main
+      Stage: PRODUCTION
+      EnableAutoBuild: false
+
+  Users:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      UsernameConfiguration:
+        CaseSensitive: false
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 2
+
+  WebClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref Users
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_PASSWORD_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+
+  EventStore:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+
+  Documents:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+
+  DocumentsPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Documents
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt Documents.Arn
+              - !Sub '${Documents.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  Notifications:
+    Type: AWS::SNS::Topic
+
+  Api:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: '$default'
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 30
+        ThrottlingRateLimit: 15
+      CorsConfiguration:
+        AllowMethods: [GET, POST, DELETE, OPTIONS]
+        AllowHeaders: [authorization, content-type]
+        AllowOrigins:
+          - !If [UseWebOrigin, !Ref WebOrigin, !Sub 'https://main.${Hosting.DefaultDomain}']
+        MaxAge: 600
+      Auth:
+        DefaultAuthorizer: Organiser
+        Authorizers:
+          Organiser:
+            IdentitySource: '$request.header.Authorization'
+            JwtConfiguration:
+              issuer: !Sub 'https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}/${Users}'
+              audience: [!Ref WebClient]
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/
+      Handler: main.handler
+      Timeout: 60
+      Environment:
+        Variables:
+          RIPPLE_TABLE: !Ref EventStore
+          RIPPLE_TOPIC_ARN: !Ref Notifications
+          RIPPLE_BUCKET: !Ref Documents
+          RIPPLE_WORKFLOW_ARN: !Ref RecoveryWorkflow
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:Scan]
+              Resource: !GetAtt EventStore.Arn
+            - Effect: Allow
+              Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+              Resource: !Sub '${Documents.Arn}/*/documents/*'
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref Notifications
+            - Effect: Allow
+              Action: states:StartSyncExecution
+              Resource: !Ref RecoveryWorkflow
+      Events:
+        # Leave OPTIONS to HTTP API's built-in CORS responder.
+        OrganiserRead:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Path: /api/{proxy+}
+            Method: GET
+            PayloadFormatVersion: '2.0'
+        OrganiserWrite:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Path: /api/{proxy+}
+            Method: POST
+            PayloadFormatVersion: '2.0'
+        OrganiserRevoke:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Path: /api/{proxy+}
+            Method: DELETE
+            PayloadFormatVersion: '2.0'
+        VendorRead:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Path: /api/portal/{token}
+            Method: GET
+            PayloadFormatVersion: '2.0'
+            Auth:
+              Authorizer: NONE
+        VendorReply:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Path: /api/portal/{token}
+            Method: POST
+            PayloadFormatVersion: '2.0'
+            Auth:
+              Authorizer: NONE
+        Forecast:
+          Type: Schedule
+          Properties:
+            Schedule: rate(30 minutes)
+            State: !Ref WeatherSchedule
+            Input: '{"task":"weather"}'
+
+  PlannerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/
+      Handler: engine.handler
+      Timeout: 15
+      Environment:
+        Variables:
+          RIPPLE_BEDROCK_MODEL: !Ref BedrockModelId
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: bedrock:InvokeModel
+              Resource: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}'
+
+  RecoveryWorkflow:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Type: EXPRESS
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !GetAtt PlannerFunction.Arn
+      # Direct Lambda ARNs return only the function output, without an SDK envelope.
+      Definition:
+        StartAt: PlanRecovery
+        TimeoutSeconds: 23
+        States:
+          PlanRecovery:
+            Type: Task
+            Resource: !GetAtt PlannerFunction.Arn
+            Parameters:
+              task: plan
+              payload.$: '$'
+            Next: ValidatePlans
+          ValidatePlans:
+            Type: Task
+            Resource: !GetAtt PlannerFunction.Arn
+            Parameters:
+              task: validate
+              payload.$: '$'
+            End: true
+
+  ApiLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ApiFunction}'
+      RetentionInDays: 7
+
+  PlannerLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${PlannerFunction}'
+      RetentionInDays: 7
+
+Outputs:
+  ApiUrl:
+    Value: !Sub 'https://${Api}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
+  UserPoolId:
+    Value: !Ref Users
+  ClientId:
+    Value: !Ref WebClient
+  WebUrl:
+    Value: !Sub 'https://main.${Hosting.DefaultDomain}'
+  AmplifyAppId:
+    Value: !GetAtt Hosting.AppId
+  WorkflowArn:
+    Value: !Ref RecoveryWorkflow
+  NotificationsTopicArn:
+    Value: !Ref Notifications
+  DocumentsBucket:
+    Value: !Ref Documents
+  EventTable:
+    Value: !Ref EventStore

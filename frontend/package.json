@@ -1,0 +1,28 @@
+{
+  "name": "ripple-event-workspace",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build --webpack",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "next": "16.5.3",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "@xyflow/react": "^12.10.0",
+    "lucide-react": "^0.570.0",
+    "@fontsource-variable/dm-sans": "^5.2.0",
+    "@fontsource-variable/newsreader": "^5.2.0",
+    "@aws-sdk/client-cognito-identity-provider": "^3.950.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "typescript": "~5.9.3",
+    "tailwindcss": "^4.1.0",
+    "@tailwindcss/postcss": "^4.1.0"
+  }
+}

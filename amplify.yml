@@ -1,0 +1,21 @@
+# Optional Git-connected Amplify Hosting build. Set the four
+# NEXT_PUBLIC_* variables in docs/AWS.md on the branch before building.
+version: 1
+frontend:
+  phases:
+    preBuild:
+      commands:
+        - nvm use 22
+        - npm --prefix frontend ci --cache .npm
+    build:
+      commands:
+        - test -n "$NEXT_PUBLIC_API_URL" && test -n "$NEXT_PUBLIC_USER_POOL_ID" && test -n "$NEXT_PUBLIC_CLIENT_ID" && test -n "$NEXT_PUBLIC_AWS_REGION"
+        - npm --prefix frontend run build
+  artifacts:
+    baseDirectory: frontend/out
+    files:
+      - '**/*'
+  cache:
+    paths:
+      - .npm/**/*
+      - frontend/.next/cache/**/*
