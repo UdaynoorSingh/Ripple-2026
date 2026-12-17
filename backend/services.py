@@ -1,9 +1,9 @@
-"""Adapters for Step Functions, SNS, EventBridge and private S3 attachments."""
+"""Adapters for Step Functions (.waitForTaskToken), SNS, S3 manifests, and EventBridge."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
-from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -25,14 +25,13 @@ FILE_TYPES = {
 
 
 def notify(subject, message):
-    """The SNS topic is shared. Avoid publishing private event, guest or link data."""
-    if storage.cloud():
+    """Publish a generic or plan-level alert to the shared SNS topic in AWS mode."""
+    if storage.cloud() and os.getenv("RIPPLE_TOPIC_ARN"):
         try:
             storage.client("sns").publish(
-                TopicArn=os.environ["RIPPLE_TOPIC_ARN"], Subject=subject, Message=message,
+                TopicArn=os.environ["RIPPLE_TOPIC_ARN"], Subject=subject[:100], Message=message,
             )
         except AWS_ERRORS:
-            # A notification failure cannot undo an already committed change.
             logger.warning("SNS notification failed (%s)", subject)
 
 
@@ -47,11 +46,102 @@ def plan(event, disruption):
         if response.get("status") == "SUCCEEDED":
             return json.loads(response["output"])
         logger.warning("Recovery workflow returned %s", response.get("status"))
-    except AWS_ERRORS:
+    except (AWS_ERRORS, KeyError):
         logger.warning("Recovery workflow unavailable")
     result = engine.analyze(event, disruption, use_bedrock=False)
     result["message"] = "AWS workflow unavailable. These alternatives use local planning rules."
     return result
+
+
+def start_approval_flow(key: str, plan_id: str, analysis: dict) -> str | None:
+    """Start RippleApprovalFlow (Step Functions .waitForTaskToken) when in AWS mode."""
+    flow_arn = os.getenv("RIPPLE_APPROVAL_FLOW_ARN")
+    if not storage.cloud() or not flow_arn:
+        return None
+    try:
+        payload = {
+            "organiserKey": key,
+            "planId": plan_id,
+            "disruptionType": analysis.get("disruption", {}).get("type", "custom"),
+            "severity": analysis.get("severity", "Amber"),
+        }
+        resp = storage.client("stepfunctions").start_execution(
+            stateMachineArn=flow_arn,
+            name=f"ripple-{plan_id}-{uuid4().hex[:8]}",
+            input=json.dumps(payload, ensure_ascii=False),
+        )
+        return resp.get("executionArn")
+    except AWS_ERRORS:
+        logger.warning("Step Functions approval flow start failed (%s)", plan_id)
+        return None
+
+
+def complete_approval_flow(plan_id: str, result_summary: dict) -> bool:
+    """Resume the paused Step Functions execution via SendTaskSuccess."""
+    token = storage.pop_task_token(plan_id)
+    if not token:
+        return False
+    if not storage.cloud():
+        return True
+    try:
+        storage.client("stepfunctions").send_task_success(
+            taskToken=token,
+            output=json.dumps(result_summary, ensure_ascii=False),
+        )
+        return True
+    except AWS_ERRORS:
+        logger.warning("Step Functions SendTaskSuccess failed (%s)", plan_id)
+        return False
+
+
+def export_manifest(key: str, plan_id: str, state: dict, approved_plan: dict) -> dict:
+    """Export updated seating & shuttle manifest JSON to S3 (AWS) or .ripple/manifests (local)."""
+    event = state["event"]
+    manifest = {
+        "eventName": event["name"],
+        "venue": event["venue"],
+        "city": event["city"],
+        "version": state["version"],
+        "planId": plan_id,
+        "planTitle": approved_plan["title"],
+        "exportedAt": now(),
+        "zones": [
+            {
+                "id": z["id"],
+                "name": z["name"],
+                "kind": z["kind"],
+                "max_capacity": z["max_capacity"],
+                "assigned": sum(1 for g in event.get("guests_manifest", []) if g.get("zone_id") == z["id"]),
+            }
+            for z in event.get("zones", [])
+        ],
+        "shuttles": event.get("shuttles", []),
+        "timeline_tasks": event.get("timeline_tasks", []),
+        "guests_count": len(event.get("guests_manifest", [])),
+        "diffs": approved_plan.get("diffs", {}),
+    }
+    raw = json.dumps(manifest, ensure_ascii=False, indent=2).encode()
+    filename = f"manifest-v{state['version']}-{plan_id}.json"
+    if storage.cloud() and os.getenv("RIPPLE_BUCKET"):
+        try:
+            storage.client("s3").put_object(
+                Bucket=os.environ["RIPPLE_BUCKET"],
+                Key=f"{key}/manifests/{filename}",
+                Body=raw,
+                ContentType="application/json",
+            )
+        except AWS_ERRORS:
+            logger.warning("S3 manifest export failed (%s)", filename)
+    else:
+        dest = storage.db_path().parent / "manifests" / filename
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(raw)
+    return {
+        "id": uuid4().hex[:12],
+        "name": filename,
+        "size": len(raw),
+        "createdAt": now(),
+    }
 
 
 def refresh(key, event_state, revision):
@@ -61,10 +151,10 @@ def refresh(key, event_state, revision):
     storage.save(key, event_state, revision)
 
     def risk(item):
-        return item["rain"] >= 60 or "fog" in item["description"].lower()
+        return item["rain"] >= 60 or item.get("temperature", 14) < 8 or "fog" in item["description"].lower()
 
     if risk(forecast) and not (prior and prior["source"] == "live" and risk(prior)):
-        notify("Ripple weather alert", "Rain or fog may affect an event. Review the forecast in Ripple.")
+        notify("Ripple winter weather alert", "Fog, rain, or cold wave (<8°C) detected for Udaipur. Review Ripple.")
     return forecast
 
 
@@ -106,7 +196,6 @@ def upload(key, state, revision, name, content_type, data):
     try:
         storage.save(key, state, revision)
     except (storage.Conflict, storage.StorageLimit):
-        # No document reference was committed, so discard this specific new blob.
         if storage.cloud():
             s3.delete_object(**params)
         else:

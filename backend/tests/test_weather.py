@@ -1,6 +1,6 @@
-"""No tests depend on network access or on what the weather is today."""
+"""Weather tests: no network calls, deterministic winter demo, and staleness fallback."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -46,7 +46,10 @@ def requests(monkeypatch, hourly):
 
 def test_demo_is_explicit_and_works_offline(requests):
     sample = weather.demo_weather()
-    assert sample["source"] == "demo" and sample["rain"] == 85
+    assert sample["source"] == "demo"
+    assert sample["temperature"] == 11
+    assert "fog" in sample["description"].lower()
+    assert sample["stale"] is False
     assert requests == []
 
 
@@ -57,6 +60,7 @@ def test_live_window_crosses_midnight_and_ignores_other_storms(event, requests):
     assert forecast["description"] == "Heavy rain expected"
     assert forecast["location"] == "Udaipur, Rajasthan"
     assert forecast["source"] == "live"
+    assert forecast["stale"] is False
     assert datetime.fromisoformat(forecast["updatedAt"]).utcoffset() == timedelta(0)
     assert requests[0][1]["countryCode"] == "IN"
     url, query = requests[1]
@@ -105,3 +109,19 @@ def test_unavailable_service_is_never_substituted_with_demo_data(event, monkeypa
     with pytest.raises(weather.WeatherError, match="Open-Meteo is unavailable") as result:
         weather.fetch_weather(event)
     assert "private" not in str(result.value)
+
+
+def test_staleness_and_offline_fallback(event, monkeypatch):
+    old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    assert weather.is_stale({"updatedAt": old}, max_age_minutes=45) is True
+    fresh = datetime.now(timezone.utc).isoformat()
+    assert weather.is_stale({"updatedAt": fresh}, max_age_minutes=45) is False
+
+    def offline(*args, **kwargs):
+        raise httpx.TimeoutException("offline")
+
+    monkeypatch.setattr(httpx, "get", offline)
+    fallback = weather.fetch_weather_with_fallback(event)
+    assert fallback["stale"] is True
+    assert fallback["source"] == "demo"
+    assert "Open-Meteo" in fallback["fallbackReason"]

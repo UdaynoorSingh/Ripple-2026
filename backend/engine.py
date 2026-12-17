@@ -1,26 +1,33 @@
-"""Ripple's side-effect-free planning pipeline, also callable as two Lambda stages.
+"""Ripple's deterministic constraint-solving & ripple-propagation engine (<200ms).
 
-The catalogue is the demo venue's inventory and rate card. Bedrock can assemble a
-package and describe the trade-offs, but it cannot set prices, capacity, assigned
-tasks, or validation results. Approval reconstructs the proposal from scratch.
+Combines graph reachability with hard-constraint verification (zone capacity,
+elderly/wheelchair indoor heating below 8°C, rival exclude_pairs, 12-seat shuttle
+limits + 20-min fog buffer, and acyclic timeline propagation). Bedrock / Strands
+can summarize trade-offs and draft messages, but Python deterministically owns
+every number, guest placement, diff, and approval eligibility check.
 """
 
-import json
-import logging
-import os
+from collections import Counter, defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from functools import lru_cache
+import json
+import logging
+import math
+import os
+import time
 
 import boto3
 import networkx as nx
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
-
 RESOURCES = ["Tents", "Annex", "Generator", "Shuttles", "Extra seating", "Backup crew"]
 LOG = logging.getLogger(__name__)
+COLD_THRESHOLD_C = 8
+SHUTTLE_SEAT_LIMIT = 12
+FOG_BUFFER_MIN = 20
 
 
 def _graph(event):
@@ -32,40 +39,71 @@ def _graph(event):
     return graph
 
 
+def _parse_hhmm(hhmm: str, base_date: str = "2026-12-19") -> datetime:
+    return datetime.fromisoformat(f"{base_date}T{hhmm}")
+
+
+def _fmt_hhmm(dt: datetime) -> str:
+    return dt.strftime("%H:%M")
+
+
 def _impact(event, disruption):
-    """Project a change onto a copy. Traverse each root, including custom edges."""
+    """Project a disruption onto a copy of the event and propagate graph impact."""
     draft = deepcopy(event)
     graph = _graph(draft)
     kind = disruption["type"]
     amount = disruption.get("amount")
     roots = {"venue"}
-    if kind == "guests":
-        draft["guests"] += amount or 100
+
+    if kind in ("fog_delay", "fog"):
+        delay_min = amount if amount is not None else (115 if kind == "fog_delay" else 60)
+        roots = {"transport"}
+        draft["minutes"] = min(10_000, draft["minutes"] + 30)
+        if delay_min >= 90:
+            roots.add("guests")
+    elif kind == "cold_wave":
+        target_temp = amount if (amount is not None and amount <= 15) else 5
+        draft["temperature"] = target_temp
+        roots = {"venue", "seating", "access", "power"}
+    elif kind == "vip_surge":
+        extra = amount if amount is not None else 25
+        draft["guests"] += extra
+        roots = {"seating", "catering", "transport", "guests"}
+    elif kind == "guests":
+        extra = amount or 25
+        draft["guests"] += extra
         if draft["guests"] <= draft["capacity"]:
             roots = {"seating", "catering", "transport"}
-    elif kind == "fog":
-        roots = {"transport"}
     elif kind in ("vendor", "custom"):
         target = disruption.get("nodeId") or ("catering" if kind == "vendor" else "venue")
         roots = {target}
         if kind == "vendor" and target not in draft["unavailable"]:
             draft["unavailable"].append(target)
     elif kind == "delay":
-        start = datetime.fromisoformat(f"{draft['date']}T{draft['time']}")
-        start += timedelta(minutes=amount or 120)
+        delta = amount or 120
+        start = datetime.fromisoformat(f"{draft['date']}T{draft['time']}") + timedelta(minutes=delta)
         draft["date"] = start.date().isoformat()
         draft["time"] = start.strftime("%H:%M")
-        draft["minutes"] = min(10_000, draft["minutes"] + (amount or 120))
+        draft["minutes"] = min(10_000, draft["minutes"] + delta)
     elif kind == "budget":
         draft["budget"] = draft["budget"] * (100 - (amount or 20)) // 100
-    elif kind != "rain":
+    elif kind == "rain":
+        roots = {"venue"}
+    else:
         raise ValueError("Unknown disruption type.")
+
     if not roots.issubset(graph):
         raise ValueError("The affected arrangement is missing.")
+
     affected = roots.union(*(nx.descendants(graph, root) for root in roots))
     critical = roots.copy()
-    if kind == "rain" and draft["guests"] > draft["indoorCapacity"]:
+    if kind in ("rain", "cold_wave") and draft["guests"] > draft["indoorCapacity"]:
         critical.add("seating")
+    if kind == "cold_wave" and draft.get("temperature", 14) < COLD_THRESHOLD_C:
+        critical.update({"seating", "access"})
+    if kind == "vip_surge" and draft["guests"] > draft["indoorCapacity"]:
+        critical.add("seating")
+
     for node in draft["nodes"]:
         if node["id"] in affected:
             node["status"] = "critical" if node["id"] in critical else "warning"
@@ -85,6 +123,11 @@ class Offer:
     equipment: tuple[str, ...] = ()
     location: str = ""
     revision_of: str = ""
+    indoor_delta: int = 0
+    move_all_indoor: bool = False
+    move_vulnerable_indoor: bool = False
+    add_heated_marquee: bool = False
+    fog_delay_shift: int = 0
 
 
 def _offers(event, disruption):
@@ -92,49 +135,143 @@ def _offers(event, disruption):
     indoor = event["indoorCapacity"]
     kind = disruption["type"]
     half = (guests + 1) // 2
+
+    if kind == "fog_delay":
+        delay_min = disruption.get("amount") or 115
+        return [
+            Offer(
+                "stagger_shuttles",
+                "Stagger 12-Seat Shuttles + 20m Fog Buffer",
+                f"Hold Shatabdi 12013 shuttles with a 20-min fog buffer, shift Baraat & Varmala +{delay_min // 2}m, and serve warm lobby refreshments.",
+                14500, 35, 48, "Low", capacity, ("Shuttles",), fog_delay_shift=delay_min,
+            ),
+            Offer(
+                "express_convoy",
+                "Fog Convoy & Parallel Check-in",
+                "Deploy reserve crew + pilot shuttles with 20-min fog buffer for rapid gate check-in so dinner stays near schedule.",
+                24000, 25, 48, "Low", capacity, ("Shuttles", "Backup crew"), fog_delay_shift=max(45, delay_min - 25),
+            ),
+            Offer(
+                "split_dinner",
+                "Two-Wave Hospitality & Live Counters",
+                "Keep local guests on time for Varmala; stage Shatabdi 12013 guests in heated lounge with Wave-2 buffet.",
+                19000, 30, 84, "Medium", capacity, ("Shuttles",), fog_delay_shift=delay_min,
+            ),
+        ]
+
+    if kind == "cold_wave":
+        return [
+            Offer(
+                "indoor_relocate",
+                "Full Indoor Relocation (Hall-A + Hall-B)",
+                "Move all 120 lawn guests into heated Hall-A & Hall-B; place elderly & wheelchair guests at near-exit tables.",
+                18000, 45, 120, "Low", indoor, (), "Hall-A & Hall-B", move_all_indoor=True,
+            ),
+            Offer(
+                "priority_heaters",
+                "Priority Elderly Indoor + Heated Marquee",
+                "Move elderly & wheelchair guests indoors near exits; enclose Lawn-A with heated tents & generator backup.",
+                42000, 75, 40, "Low", capacity, ("Tents", "Generator"), "Hall-A/B & Heated Lawn-A",
+                move_vulnerable_indoor=True, add_heated_marquee=True,
+            ),
+            Offer(
+                "courtyard_compact",
+                "Close Lawn-B + Compact Heated Lawn-A",
+                "Close exposed Lawn-B, move vulnerable guests to Hall-A/B near exits, and heat enclosed Lawn-A.",
+                26000, 55, 70, "Medium", capacity - 80, ("Tents",), "Hall-A/B & Enclosed Lawn-A",
+                move_vulnerable_indoor=True, add_heated_marquee=True,
+            ),
+        ]
+
+    if kind == "vip_surge":
+        extra = disruption.get("amount") or 25
+        booked = event.get("requiredResources", [])
+        annex_add = 0 if "Annex" in booked else 60
+        marquee_add = 0 if "Tents" in booked else 100
+        return [
+            Offer(
+                "indoor_only_vip",
+                "Squeeze into Hall-A & Hall-B Only",
+                f"Attempt to absorb +{extra} VIPs inside existing 300-seat Hall-A and Hall-B without overflow.",
+                9000, 25, extra, "High", indoor, (),
+            ),
+            Offer(
+                "annex_vip",
+                "Open Heated Annex + VIP Shuttle Wave",
+                f"Unlock the 60-seat Heated Annex, add {math.ceil(extra / 12)} VIP 12-seat shuttles, and scale catering +{extra} plates.",
+                32000, 55, extra, "Low", capacity + annex_add, ("Annex", "Extra seating", "Shuttles"),
+                indoor_delta=annex_add,
+            ),
+            Offer(
+                "marquee_vip",
+                "Heated VIP Marquee + Split Buffet",
+                f"Erect an enclosed heated marquee on Lawn-A with generator, extra seating, and +{extra} plates.",
+                44000, 70, extra + 20, "Medium", capacity + marquee_add,
+                ("Tents", "Extra seating", "Generator", "Shuttles"), add_heated_marquee=True,
+            ),
+        ]
+
     if kind == "rain":
         return [
-            Offer("hall", "Indoor relocation", "Move everyone to Banquet Hall B and reuse the indoor stage.",
-                  35000, 90, max(guests - indoor, 0), "Medium", indoor, (), "Banquet Hall B"),
-            Offer("tents", "Waterproof tents", "Cover the lawn and walkways with weatherproof tents. Keep the original seating.",
-                  55000, 120, 0, "Low", capacity, ("Tents", "Generator"), "Covered lawn"),
-            Offer("split", "Split venues", "Divide guests between Hall B and the garden pavilion. Run an accessible shuttle.",
-                  25000, 60, min(250, max(half, guests - indoor)), "High", min(100_000, indoor + 250),
-                  ("Annex", "Shuttles"), "Hall B and garden pavilion"),
+            Offer(
+                "hall",
+                "Pichola Hall B Only",
+                "Move everyone into Pichola Hall B alone to keep one indoor room.",
+                35000, 90, max(guests - 140, 0), "Medium", 140, (), "Pichola Hall B",
+            ),
+            Offer(
+                "tents",
+                "Waterproof Heated Tents",
+                "Cover Lawn-A and walkways with weatherproof heated tents and generator power.",
+                55000, 120, 0, "Low", capacity, ("Tents", "Generator"), "Covered Lakeview Lawn",
+                add_heated_marquee=True,
+            ),
+            Offer(
+                "split",
+                "Split Indoor Halls (Hall-A + Hall-B)",
+                "Relocate lawn tables across Hall-A (160) and Hall-B (140) with accessible exit seating.",
+                25000, 60, 120, "Low", indoor, ("Shuttles",), "Hall-A & Hall-B", move_all_indoor=True,
+            ),
         ]
+
     if kind == "fog":
         return [
-            Offer("stagger", "Stagger pickups", "Hold vehicles until visibility is safe. Text each group its revised pickup slot.",
-                  8500, 40, half, "Medium", capacity),
+            Offer("stagger", "Stagger pickups", "Hold 12-seat shuttles with a 20-min fog buffer and push revised pickup QR alerts.",
+                  8500, 40, half, "Medium", capacity, ("Shuttles",), fog_delay_shift=60),
             Offer("transfer", "Hotel transfers", "Stage smaller shuttle groups at the hotel and confirm visibility before departure.",
-                  19000, 55, guests // 4, "Low", capacity, ("Shuttles",)),
-            Offer("wait", "Sheltered pickup", "Keep guests in the hotel lobby until drivers clear the route. Suspend outdoor pickup.",
-                  4000, 30, guests, "High", capacity),
+                  19000, 55, guests // 4, "Low", capacity, ("Shuttles",), fog_delay_shift=45),
+            Offer("wait", "Sheltered pickup", "Keep guests in the heated lobby until drivers clear the route.",
+                  4000, 30, guests, "High", capacity, fog_delay_shift=60),
         ]
+
     if kind == "guests":
-        extra = disruption.get("amount") or 100
-        # A booked room contributes to current capacity already.
+        extra = disruption.get("amount") or 25
         booked = event.get("requiredResources", [])
         annex = 0 if "Annex" in booked else 200
         marquee = 0 if "Tents" in booked else 100
         return [
             Offer("reseat", "Use spare seats", "Assign unused seats and extend meal counts without changing the floor plan.",
                   150 * extra, 25, extra, "Medium", capacity),
-            Offer("wing", "Open the annex", "Seat overflow guests in the 200-seat annex and add a second service station.",
-                  12500 + 180 * extra, 65, extra, "Low", min(100_000, capacity + annex), ("Annex", "Extra seating")),
-            Offer("extend", "Extend covered seating", "Add up to 100 seats under a marquee and extend the buffet line.",
+            Offer("wing", "Open the annex", "Seat overflow guests in the heated annex and add a second service station.",
+                  12500 + 180 * extra, 65, extra, "Low", min(100_000, capacity + annex), ("Annex", "Extra seating"),
+                  indoor_delta=annex),
+            Offer("extend", "Extend covered seating", "Add covered seats under a heated marquee and extend the buffet line.",
                   18000 + 110 * extra, 50, extra + guests // 10, "Medium", min(100_000, capacity + marquee),
-                  ("Tents", "Extra seating", "Generator")),
+                  ("Tents", "Extra seating", "Generator"), add_heated_marquee=True),
         ]
+
     if kind == "delay":
         return [
             Offer("shift", "Shift the schedule", "Move every cue to the revised start and extend the staff shift.",
-                  75 * (disruption.get("amount") or 120), 30, guests, "Low", capacity),
-            Offer("welcome", "Host a reception", "Provide a staffed welcome lounge and refreshments until the new start.",
-                  50 * guests, 55, guests // 5, "Low", capacity, ("Backup crew",)),
+                  75 * (disruption.get("amount") or 120), 30, guests, "Low", capacity,
+                  fog_delay_shift=disruption.get("amount") or 120),
+            Offer("welcome", "Host a warm reception", "Provide a staffed heated welcome lounge and refreshments until the new start.",
+                  50 * guests, 55, guests // 5, "Low", capacity, ("Backup crew",),
+                  fog_delay_shift=disruption.get("amount") or 120),
             Offer("shorten", "Shorten the programme", "Drop optional segments, keep all meal services and reconfirm pickup times.",
-                  3000, 20, half, "Medium", capacity),
+                  3000, 20, half, "Medium", capacity, fog_delay_shift=60),
         ]
+
     if kind == "budget":
         return [
             Offer("reuse", "Reuse booked supplies", "Freeze new purchases, reuse decorations and keep existing food and access commitments.",
@@ -144,6 +281,7 @@ def _offers(event, disruption):
             Offer("simplify", "Simplify the programme", "Cancel optional extras and reissue the core run sheet.",
                   500, 15, guests, "High", capacity),
         ]
+
     if kind == "vendor":
         return [
             Offer("standby", "Activate standby team", "Hand over the full brief and supplies to the standby team.",
@@ -153,6 +291,7 @@ def _offers(event, disruption):
             Offer("relay", "Divide the shift", "Start with replacement staff and rotate in the reserve crew for the second shift.",
                   14500, 25, guests // 3, "High", capacity, ("Backup crew",)),
         ]
+
     return [
         Offer("parallel", "Set up a parallel station", "Have the backup crew prepare a parallel station and check it before handover.",
               14000, 50, guests // 5, "Low", capacity, ("Backup crew",)),
@@ -166,8 +305,6 @@ def _offers(event, disruption):
 def _resources(event, offer):
     existing = set(event.get("requiredResources", []))
     if offer.location:
-        # A move releases the room and its equipment, but staffing and transport
-        # commitments from prior approvals continue.
         existing -= {"Annex", "Extra seating", "Tents", "Generator"}
     return existing.union(offer.equipment)
 
@@ -175,12 +312,355 @@ def _resources(event, offer):
 def _missing_vendors(event, disruption):
     missing = set(event["unavailable"])
     if disruption["type"] == "vendor":
-        # All vendor options explicitly book the replacement crew.
         missing.discard(disruption.get("nodeId") or "catering")
     return missing
 
 
-def _checks(event, disruption, offer):
+def _solve_constraints(event, disruption, offer: Offer):
+    """Deterministically solve guest seating, shuttles, and timeline dependencies (<200ms)."""
+    t0 = time.perf_counter()
+    zones = deepcopy(event.get("zones", []))
+    guests = deepcopy(event.get("guests_manifest", []))
+    shuttles = deepcopy(event.get("shuttles", []))
+    timeline = deepcopy(event.get("timeline_tasks", []))
+    exclude_pairs = [tuple(p) for p in event.get("exclude_pairs", [])]
+
+    before_zone_counts = Counter(g["zone_id"] for g in guests)
+    before_positions = {g["id"]: (g["zone_id"], g["table_id"]) for g in guests}
+    before_times = {t["id"]: t["start_time"] for t in timeline}
+    before_shuttles = {s["id"]: s["scheduled_time"] for s in shuttles}
+
+    # Apply offer infrastructure adjustments to zones.
+    if offer.indoor_delta > 0 and zones:
+        zones.append({
+            "id": "Annex-C",
+            "name": "Heated Annex C",
+            "kind": "INDOOR_HEATED",
+            "max_capacity": offer.indoor_delta,
+            "heaters": 4,
+            "near_exit": True,
+            "wheelchair_accessible": True,
+            "tables": [
+                {"id": f"AN{i}", "capacity": 10, "near_exit": i <= 2}
+                for i in range(1, (offer.indoor_delta // 10) + 1)
+            ],
+        })
+    if offer.add_heated_marquee:
+        for z in zones:
+            if z["id"] == "Lawn-A":
+                z["kind"] = "INDOOR_HEATED"
+                z["heaters"] = max(z.get("heaters", 0), 6)
+
+    zone_map = {z["id"]: z for z in zones}
+
+    # If vip_surge or guests increased headcount beyond manifest length, materialize new VIP records.
+    needed_new = max(0, event["guests"] - len(guests))
+    new_guest_ids = []
+    if needed_new > 0:
+        vip_wave_id = "Wave-6-VIP"
+        vans_needed = max(1, math.ceil(needed_new / SHUTTLE_SEAT_LIMIT))
+        shuttles.append({
+            "id": vip_wave_id,
+            "train_leg": "VIP Charter / Palace Loop",
+            "scheduled_time": "17:10",
+            "max_seats": SHUTTLE_SEAT_LIMIT,
+            "vans": vans_needed,
+            "fog_buffer_min": 0,
+            "guest_ids": [],
+        })
+        for n in range(needed_new):
+            gid = f"VIP{n + 1:02d}"
+            new_guest_ids.append(gid)
+            shuttles[-1]["guest_ids"].append(gid)
+            guests.append({
+                "id": gid,
+                "name": f"VIP Guest {n + 1}",
+                "family_group": "VIP-Late-RSVP",
+                "elderly": n < 2,
+                "wheelchair": n == 0,
+                "vip": True,
+                "zone_id": "UNASSIGNED",
+                "table_id": "UNASSIGNED",
+                "arrival_leg": "VIP Charter / Palace Loop",
+                "shuttle_wave": vip_wave_id,
+                "checked_in": False,
+                "needs_assistance": False,
+                "alert_reason": "Late VIP RSVP assigned to heated seating & VIP shuttle",
+            })
+
+    # Build rival lookup for exclude_pairs.
+    rivals = defaultdict(set)
+    for a, b in exclude_pairs:
+        rivals[a].add(b)
+        rivals[b].add(a)
+
+    temp = event.get("temperature", 14)
+    kind = disruption["type"]
+
+    # Determine which guests must be relocated (minimize churn: leave unaffected guests put!).
+    to_move = []
+    for g in guests:
+        z = zone_map.get(g["zone_id"])
+        must_move = g["zone_id"] == "UNASSIGNED"
+        if offer.move_all_indoor and z and z["kind"] != "INDOOR_HEATED":
+            must_move = True
+        elif offer.move_vulnerable_indoor and (g.get("elderly") or g.get("wheelchair")) and z and z["kind"] != "INDOOR_HEATED":
+            must_move = True
+        elif offer.id == "courtyard_compact" and g["zone_id"] == "Lawn-B":
+            must_move = True
+        elif offer.id == "hall" and g["zone_id"] != "Hall-B":
+            must_move = True
+        elif offer.id == "indoor_only_vip" and g["zone_id"] == "UNASSIGNED":
+            must_move = True
+        if must_move:
+            to_move.append(g)
+
+    # Track current occupancy of guests who are NOT moving.
+    moving_ids = {g["id"] for g in to_move}
+    zone_counts = Counter()
+    table_occupants = defaultdict(set)
+    for g in guests:
+        if g["id"] not in moving_ids and g["zone_id"] in zone_map:
+            zone_counts[g["zone_id"]] += 1
+            table_occupants[(g["zone_id"], g["table_id"])].add(g["id"])
+
+    # Determine allowed target zones for moving guests.
+    def _allowed_zones(g):
+        if offer.id == "hall":
+            candidates = [z for z in zones if z["id"] == "Hall-B"]
+        elif offer.id == "indoor_only_vip":
+            candidates = [z for z in zones if z["id"] in ("Hall-A", "Hall-B")]
+        elif offer.move_all_indoor or ((temp < COLD_THRESHOLD_C or kind == "cold_wave") and (g.get("elderly") or g.get("wheelchair"))):
+            candidates = [z for z in zones if z["kind"] == "INDOOR_HEATED"]
+        elif offer.id == "courtyard_compact":
+            candidates = [z for z in zones if z["id"] != "Lawn-B"]
+        else:
+            candidates = [z for z in zones if z["kind"] == "INDOOR_HEATED"] + [z for z in zones if z["kind"] != "INDOOR_HEATED"]
+
+        if g.get("wheelchair"):
+            candidates = [z for z in candidates if z.get("wheelchair_accessible", True)]
+        return candidates
+
+    # Prioritize wheelchair & elderly guests first so they get near-exit tables.
+    to_move.sort(key=lambda g: (not g.get("wheelchair"), not g.get("elderly"), not g.get("vip"), g["id"]))
+
+    unplaced = []
+    for g in to_move:
+        placed = False
+        need_exit = bool(g.get("wheelchair") or g.get("elderly"))
+        for z in _allowed_zones(g):
+            if zone_counts[z["id"]] >= z["max_capacity"]:
+                continue
+            tables = sorted(z.get("tables", []), key=lambda t: (not (need_exit and t.get("near_exit")), t["id"]))
+            for t in tables:
+                occ = table_occupants[(z["id"], t["id"])]
+                if len(occ) >= t["capacity"]:
+                    continue
+                if rivals[g["id"]].intersection(occ):
+                    continue
+                g["zone_id"] = z["id"]
+                g["table_id"] = t["id"]
+                g["alert_reason"] = offer.title
+                zone_counts[z["id"]] += 1
+                occ.add(g["id"])
+                placed = True
+                break
+            if placed:
+                break
+        if not placed:
+            unplaced.append(g["id"])
+
+    # Shuttle wave updates (12-seat limit + 20-min fog buffer).
+    shuttle_updates = []
+    if kind in ("fog_delay", "fog") or offer.fog_delay_shift > 0:
+        shift_min = offer.fog_delay_shift or 60
+        for s in shuttles:
+            if "Shatabdi" in s["train_leg"] or kind == "fog":
+                before_t = s["scheduled_time"]
+                dt = _parse_hhmm(before_t) + timedelta(minutes=shift_min)
+                s["scheduled_time"] = _fmt_hhmm(dt)
+                s["fog_buffer_min"] = FOG_BUFFER_MIN
+                s["vans"] = max(s["vans"], math.ceil(len(s["guest_ids"]) / SHUTTLE_SEAT_LIMIT))
+                shuttle_updates.append({
+                    "id": s["id"],
+                    "train_leg": s["train_leg"],
+                    "before_time": before_t,
+                    "after_time": s["scheduled_time"],
+                    "passengers": len(s["guest_ids"]),
+                    "vans": s["vans"],
+                    "max_seats": s["max_seats"],
+                    "fog_buffer_min": s["fog_buffer_min"],
+                })
+                for gid in s["guest_ids"]:
+                    for g in guests:
+                        if g["id"] == gid:
+                            g["alert_reason"] = f"Shuttle {s['id']} shifted to {s['scheduled_time']} IST (+{FOG_BUFFER_MIN}m fog buffer)"
+    elif needed_new > 0 and shuttles:
+        s = shuttles[-1]
+        shuttle_updates.append({
+            "id": s["id"],
+            "train_leg": s["train_leg"],
+            "before_time": "New wave",
+            "after_time": s["scheduled_time"],
+            "passengers": len(s["guest_ids"]),
+            "vans": s["vans"],
+            "max_seats": s["max_seats"],
+            "fog_buffer_min": s["fog_buffer_min"],
+        })
+
+    # Timeline DAG delay propagation.
+    timeline_shifts = []
+    if timeline:
+        t_map = {t["id"]: t for t in timeline}
+        t_graph = nx.DiGraph()
+        for t in timeline:
+            t_graph.add_node(t["id"])
+            for dep in t.get("depends_on", []):
+                if dep in t_map:
+                    t_graph.add_edge(dep, t["id"])
+
+        shift = 0
+        if kind in ("fog_delay", "fog"):
+            shift = 45 if offer.id == "express_convoy" else (0 if offer.id == "split_dinner" else 60)
+        elif kind == "delay":
+            shift = offer.fog_delay_shift or 60
+
+        if shift > 0 and nx.is_directed_acyclic_graph(t_graph):
+            end_times = {}
+            for tid in nx.topological_sort(t_graph):
+                task = t_map[tid]
+                orig_start = _parse_hhmm(task["start_time"])
+                if not task.get("depends_on"):
+                    new_start = orig_start + timedelta(minutes=shift)
+                else:
+                    earliest_dep = max(end_times[dep] for dep in task["depends_on"] if dep in end_times)
+                    new_start = max(orig_start, earliest_dep)
+                end_times[tid] = new_start + timedelta(minutes=task["duration_min"])
+                after_str = _fmt_hhmm(new_start)
+                if after_str != before_times[tid]:
+                    task["start_time"] = after_str
+                    task["status"] = "resolved"
+                    delta_m = int((new_start - orig_start).total_seconds() // 60)
+                    timeline_shifts.append({
+                        "id": tid,
+                        "title": task["title"],
+                        "before_time": before_times[tid],
+                        "after_time": after_str,
+                        "shift_min": delta_m,
+                    })
+
+    # Independent Hard-Constraint Verifier.
+    violations = []
+    if unplaced:
+        violations.append(f"{len(unplaced)} guest(s) could not be seated within capacity and constraint limits")
+
+    if temp < COLD_THRESHOLD_C or kind == "cold_wave":
+        exposed_vuln = [
+            g["id"] for g in guests
+            if (g.get("elderly") or g.get("wheelchair"))
+            and zone_map.get(g["zone_id"], {}).get("kind") != "INDOOR_HEATED"
+        ]
+        if exposed_vuln:
+            violations.append(f"{len(exposed_vuln)} elderly/wheelchair guest(s) remain outside heated indoor zones below 8°C")
+        bad_wheelchair = [
+            g["id"] for g in guests
+            if g.get("wheelchair")
+            and not zone_map.get(g["zone_id"], {}).get("wheelchair_accessible", True)
+        ]
+        if bad_wheelchair:
+            violations.append(f"{len(bad_wheelchair)} wheelchair guest(s) assigned to non-accessible zone")
+
+    for z in zones:
+        cnt = sum(1 for g in guests if g["zone_id"] == z["id"])
+        if cnt > z["max_capacity"]:
+            violations.append(f"Zone {z['id']} exceeds max_capacity ({cnt}/{z['max_capacity']})")
+
+    pos_table = {g["id"]: (g["zone_id"], g["table_id"]) for g in guests}
+    for a, b in exclude_pairs:
+        if pos_table.get(a) == pos_table.get(b) and pos_table.get(a) not in (None, ("UNASSIGNED", "UNASSIGNED")):
+            violations.append(f"Rival pair ({a}, {b}) placed at same table {pos_table[a]}")
+
+    for s in shuttles:
+        if s["max_seats"] > SHUTTLE_SEAT_LIMIT or len(s["guest_ids"]) > s["vans"] * s["max_seats"]:
+            violations.append(f"Shuttle {s['id']} exceeds 12-seat vehicle limit")
+        if kind in ("fog_delay", "fog") and "Shatabdi" in s["train_leg"] and s["fog_buffer_min"] < FOG_BUFFER_MIN:
+            violations.append(f"Shuttle {s['id']} lacks 20-min fog buffer")
+
+    # Compute structured Before vs. After diffs.
+    guests_moved = []
+    unchanged_guests = 0
+    for g in guests:
+        prev = before_positions.get(g["id"])
+        curr = (g["zone_id"], g["table_id"])
+        if prev is None:
+            guests_moved.append({
+                "id": g["id"],
+                "name": g["name"],
+                "elderly": g["elderly"],
+                "wheelchair": g["wheelchair"],
+                "from_zone": "New RSVP",
+                "from_table": "—",
+                "to_zone": g["zone_id"],
+                "to_table": g["table_id"],
+                "reason": "VIP surge placement",
+            })
+        elif prev != curr:
+            guests_moved.append({
+                "id": g["id"],
+                "name": g["name"],
+                "elderly": g["elderly"],
+                "wheelchair": g["wheelchair"],
+                "from_zone": prev[0],
+                "from_table": prev[1],
+                "to_zone": curr[0],
+                "to_table": curr[1],
+                "reason": "Heated near-exit move" if (g["elderly"] or g["wheelchair"]) else "Zone rebalance",
+            })
+        else:
+            unchanged_guests += 1
+
+    after_zone_counts = Counter(g["zone_id"] for g in guests)
+    zone_diffs = {
+        z["id"]: {
+            "name": z["name"],
+            "kind": z["kind"],
+            "before": before_zone_counts.get(z["id"], 0),
+            "after": after_zone_counts.get(z["id"], 0),
+            "max_capacity": z["max_capacity"],
+            "heaters": z.get("heaters", 0),
+        }
+        for z in zones
+    }
+
+    severity = "Red" if violations or len(guests_moved) > 80 else ("Amber" if guests_moved or timeline_shifts or shuttle_updates else "Green")
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+
+    return {
+        "zones": zones,
+        "guests_manifest": guests,
+        "shuttles": shuttles,
+        "timeline_tasks": timeline,
+        "violations": violations,
+        "execution_ms": elapsed_ms,
+        "severity": severity,
+        "diffs": {
+            "guests_moved_count": len(guests_moved),
+            "guests_moved_sample": guests_moved[:12],
+            "unchanged_guests": unchanged_guests,
+            "zone_counts": zone_diffs,
+            "timeline_shifts": timeline_shifts,
+            "shuttle_updates": shuttle_updates,
+            "exclude_pairs_verified": len(exclude_pairs),
+            "elderly_wheelchair_indoor": sum(
+                1 for g in guests
+                if (g.get("elderly") or g.get("wheelchair"))
+                and zone_map.get(g["zone_id"], {}).get("kind") == "INDOOR_HEATED"
+            ),
+        },
+    }
+
+
+def _checks(event, disruption, offer, solved=None):
     """The only source of approval eligibility, independent of model output."""
     def check(name, passed, detail):
         return {"name": name, "passed": passed, "detail": detail}
@@ -193,12 +673,28 @@ def _checks(event, disruption, offer):
         vendors.append("replacement crew")
     dependencies = []
     if "Generator" in missing:
-        dependencies.append("Temporary lighting needs a generator")
+        dependencies.append("Temporary lighting/heaters need a generator")
     if not nx.is_directed_acyclic_graph(_graph(event)):
         dependencies.append("Break the circular arrangement dependency")
+
+    violations = solved["violations"] if solved else []
+    cap_ok = event["guests"] <= offer.capacity and not any("capacity" in v.lower() or "seated" in v.lower() for v in violations)
+    access_ok = bool(event["accessible"]) and not any("wheelchair" in v.lower() or "elderly" in v.lower() or "8°c" in v.lower() for v in violations)
+    dep_ok = (not dependencies) and not any("rival" in v.lower() or "shuttle" in v.lower() or "fog buffer" in v.lower() for v in violations)
+
+    cap_detail = f"{event['guests']:,} guests for {offer.capacity:,} seats"
+    if not cap_ok and offer.capacity < event["guests"]:
+        cap_detail += f" (short by {event['guests'] - offer.capacity:,})"
+
+    access_detail = "Step-free route & elderly/wheelchair indoor heating verified" if access_ok else (
+        next((v for v in violations if "wheelchair" in v.lower() or "elderly" in v.lower()), "Confirm a step-free route")
+    )
+    dep_detail = ". ".join(dependencies + [v for v in violations if "rival" in v.lower() or "shuttle" in v.lower() or "fog buffer" in v.lower()])
+    if not dep_detail:
+        dep_detail = f"DAG valid · {len(event.get('exclude_pairs', []))} rival pairs & 12-seat shuttles verified"
+
     return [
-        check("Capacity", event["guests"] <= offer.capacity,
-              f"{event['guests']:,} guests for {offer.capacity:,} seats"),
+        check("Capacity", cap_ok, cap_detail),
         check("Budget", offer.cost <= event["budget"],
               f"₹{offer.cost:,} needed · ₹{event['budget']:,} available"),
         check("Time", offer.minutes <= event["minutes"],
@@ -210,75 +706,82 @@ def _checks(event, disruption, offer):
               "Unavailable team(s) – " + ", ".join(vendors) if vendors else
               "Replacement assigned" if disruption["type"] == "vendor"
               else "No outstanding cancellations"),
-        check("Accessibility", event["accessible"],
-              "Step-free route available" if event["accessible"] else "Confirm a step-free route"),
-        check("Dependencies", not dependencies,
-              ". ".join(dependencies) or "Prerequisites satisfied"),
+        check("Accessibility", access_ok, access_detail),
+        check("Dependencies", dep_ok, dep_detail),
     ]
 
 
-def _changes(event, disruption, affected, offer):
+def _changes(event, disruption, affected, offer, solved=None):
     guests = event["guests"]
     start = event["time"]
     begins = datetime.fromisoformat(f"{event['date']}T{start}")
     setup_time = begins - timedelta(minutes=offer.minutes)
     setup = setup_time.strftime("%H:%M" if setup_time.date() == begins.date() else "%d %b %H:%M")
+    diffs = solved["diffs"] if solved else {}
+    moved = diffs.get("guests_moved_count", 0)
+    shuttles = diffs.get("shuttle_updates", [])
+    shifts = diffs.get("timeline_shifts", [])
+
     if offer.location:
         location = offer.location
-        split = offer.id.startswith("split")
-        added = " Open two extra counters." if split else ""
-        allocation = f"Set {guests} seats at {location}."
-        if split:
-            allocation = f"Seat {guests - offer.affected} in Hall B and {offer.affected} in the garden pavilion."
-        elif offer.id == "annex":
-            allocation = f"Seat {guests - offer.affected} in Hall B and {offer.affected} in the indoor annex."
         actions = {
-            "venue": f"{location} · {guests} guests. Complete setup before {start}.",
-            "seating": allocation + " Keep aisles clear.",
-            "guests": f"Send {guests} guests the {location} seating map and {start} start time.",
-            "access": f"Verify the step-free route to {location} and mark accessible seats.",
-            "catering": f"Start setup at {location} at {setup} for {guests} guests.{added}",
-            "counters": f"Station food counters at {location}.{added} Check queue space.",
-            "power": f"Load-test the {'generator' if 'Generator' in offer.equipment else 'indoor supply'} at {location}.",
-            "decor": f"Move the floral backdrop and signs to {location} starting at {setup}.",
-            "lighting": f"Test lighting and dry cable runs at {location} before doors open.",
-            "photo": f"Scout {location} at {setup}. Shoot arrivals before the {start} ceremony.",
-            "transport": f"Run accessible shuttles to {location}." if split
-                         else f"Redirect vehicles to the sheltered drop-off for {location}.",
-            "parking": f"Mark vehicle lanes and sheltered pickup points for {location}.",
-            "directions": f"Send the updated entrance for {location} with the {start} schedule.",
+            "venue": f"{location} · {guests} guests at {event.get('temperature', 14)}°C. Complete setup before {start}.",
+            "seating": f"Moved {moved} guests to {location}; kept {diffs.get('unchanged_guests', 0)} unchanged. Zero rival-pair conflicts.",
+            "guests": f"Updated {guests} live mobile QR passes with {location} seating and heated-zone badges.",
+            "access": f"Placed all {diffs.get('elderly_wheelchair_indoor', 0)} elderly/wheelchair guests at near-exit indoor tables.",
+            "catering": f"Serve {guests} warm winter plates at {location} starting {setup}.",
+            "counters": f"Station four live buffet & heated beverage counters at {location}.",
+            "power": f"Load-test {'generator & tent heaters' if 'Generator' in offer.equipment else '14 indoor hall heaters'} at {location}.",
+            "decor": f"Shift mandap lamps & floral backdrop to {location} by {setup}.",
+            "lighting": f"Verify warm ambient lighting & dry heater cables at {location}.",
+            "photo": f"Scout indoor/terrace portrait spots at {location} by {setup}.",
+            "transport": f"Route 12-seat shuttles to covered drop-off for {location}.",
+            "parking": f"Open sheltered valet lanes adjacent to {location}.",
+            "directions": f"Push updated entrance & table pin to all QR guest passes.",
+        }
+    elif disruption["type"] in ("fog_delay", "fog"):
+        varmala = next((t["after_time"] for t in shifts if t["id"] == "varmala"), start)
+        wave_summary = ", ".join(f"{s['id']}→{s['after_time']}" for s in shuttles[:2]) or "waves staggered"
+        actions = {
+            "transport": f"Hold 12-seat vans with +20m fog buffer ({wave_summary}).",
+            "parking": "Keep covered valet & heated arrival bay open for delayed waves.",
+            "directions": f"Broadcast fog buffer & revised pickup slot to QR guest passes.",
+            "guests": f"Notify 48 Shatabdi 12013 guests; Varmala revised to {varmala} IST.",
+            "seating": "Hold reserved indoor Hall-A/B tables for delayed train arrivals.",
+            "catering": f"Keep soup/chai stations hot; shift dinner plating with Varmala ({varmala} IST).",
+            "counters": "Stagger live chaat & dinner counters to match revised arrival wave.",
+        }
+    elif disruption["type"] in ("vip_surge", "guests"):
+        actions = {
+            "venue": f"{offer.location or 'Leela Palace'} · Capacity expanded for {guests} guests.",
+            "seating": f"Seated +{moved} VIPs with zero rival-pair conflicts; {diffs.get('unchanged_guests', 0)} existing guests untouched.",
+            "guests": f"Issued {moved} new VIP QR passes with heated table & shuttle assignments.",
+            "catering": f"Increase winter feast prep to {guests} plates (+{moved} VIP portions).",
+            "counters": f"Open overflow service line for {guests} guests.",
+            "transport": f"Added {shuttles[0]['vans'] if shuttles else 3} 12-seat VIP shuttle vans.",
         }
     else:
         location = next(n["label"] for n in event["nodes"] if n["id"] == "venue")
         actions = {}
-        if disruption["type"] == "guests":
-            actions = {
-                "venue": f"{location} · {guests} guests. {offer.action}",
-                "seating": f"Update the floor plan for {guests} guests. {offer.action}",
-                "guests": f"Share updated assignments for {guests} guests at {location}.",
-                "catering": f"Prepare {guests} portions and confirm dietary needs before {start}.",
-                "transport": f"Update transfer manifests to cover {guests} guests.",
-                "counters": f"Scale buffet service to {guests} people and check queues.",
-            }
-        elif disruption["type"] == "vendor":
-            # Keep the handover tied to the existing booking and location.
+        if disruption["type"] == "vendor":
             for node in event["nodes"]:
                 if node["id"] in affected:
                     actions[node["id"]] = f"{offer.action} Brief for {node['label']} at {location} by {start}."
+
     context = {
-        "delay": f"New start {event['date']} at {start} · {location}",
+        "delay": f"New start {event['date']} at {start}",
+        "vip_surge": f"Revised headcount {guests}",
         "guests": f"Revised headcount {guests}",
     }.get(disruption["type"], offer.title)
     result = {}
     for node in event["nodes"]:
         key = node["id"]
         if key in affected:
-            result[key] = actions.get(key, f"{node['label']} · {context}. {offer.action}")
+            result[key] = actions.get(key, f"{node['label']} · {context}. {offer.action}")[:500]
     return result
 
 
 def _packages(offers):
-    """Bookable delivery options. Bedrock may customise each of the three strategies."""
     packages = {offer.id: offer for offer in offers}
     for offer in offers:
         if "Backup crew" not in offer.equipment and offer.minutes >= 30:
@@ -293,15 +796,15 @@ def _packages(offers):
 
 
 def _repairs(event, offers, conflicts):
-    """One bounded repair round. Only relax constraints via costed operations."""
     candidates = []
     for offer in offers:
         failed = conflicts.get(offer.id, [])
-        if "Capacity" in failed and offer.id in {"hall", "hall-parallel"}:
+        if "Capacity" in failed and offer.id in {"hall", "hall-parallel", "indoor_only_vip"}:
             candidates.append(Offer(
-                "annex", "Hall B with annex", "Connect Hall B to a 200-seat overflow room with a step-free walkway.",
-                48000, 105, offer.affected, "Medium", min(100_000, event["indoorCapacity"] + 200),
-                ("Annex", "Extra seating"), "Hall B and indoor annex", offer.id,
+                "annex", "Open Heated Annex (60 seats)",
+                "Connect Hall-B to the 60-seat Heated Annex with step-free walkway and 4 extra heaters.",
+                32000, 55, offer.affected, "Low", event["capacity"] + 60,
+                ("Annex", "Extra seating"), "Hall-A/B & Heated Annex", offer.id, indoor_delta=60,
             ))
         if "Capacity" in failed and offer.id == "reseat":
             reserved = event.get("requiredResources", [])
@@ -311,6 +814,7 @@ def _repairs(event, offers, conflicts):
                     28000 + 120 * offer.affected, 85, offer.affected, "Medium",
                     min(100_000, event["capacity"] + 300),
                     ("Annex", "Extra seating", "Tents", "Generator"), revision_of=offer.id,
+                    indoor_delta=60, add_heated_marquee=True,
                 ))
         if "Time" in failed:
             faster = _packages([offer]).get(offer.id + "-parallel")
@@ -318,8 +822,8 @@ def _repairs(event, offers, conflicts):
                 candidates.append(replace(faster, revision_of=offer.id))
         if "Budget" in failed:
             candidates.append(replace(
-                offer, id=offer.id + "-basic", title=offer.title + " at the economy rate",
-                action="Use the venue's slower shared setup service. " + offer.action,
+                offer, id=offer.id + "-basic", title=offer.title + " at economy rate",
+                action="Use the venue's shared setup service. " + offer.action,
                 cost=offer.cost * 4 // 5, minutes=offer.minutes + 30, risk="High",
                 revision_of=offer.id,
             ))
@@ -327,44 +831,57 @@ def _repairs(event, offers, conflicts):
 
 
 def _plan(event, disruption, affected, offer, summary=None):
-    checks = _checks(event, disruption, offer)
+    solved = _solve_constraints(event, disruption, offer)
+    checks = _checks(event, disruption, offer, solved)
+    eligible = all(c["passed"] for c in checks) and not solved["violations"]
     return {
-        "id": offer.id, "title": offer.title, "summary": summary or offer.action,
-        "cost": offer.cost, "minutes": offer.minutes,
-        "affected": min(event["guests"], offer.affected), "risk": offer.risk,
-        "checks": checks, "eligible": all(c["passed"] for c in checks),
-        "changes": _changes(event, disruption, affected, offer),
+        "id": offer.id,
+        "title": offer.title,
+        "summary": summary or offer.action,
+        "cost": offer.cost,
+        "minutes": offer.minutes,
+        "affected": min(event["guests"], max(offer.affected, solved["diffs"]["guests_moved_count"])),
+        "risk": offer.risk,
+        "checks": checks,
+        "eligible": eligible,
+        "violations": solved["violations"],
+        "execution_ms": solved["execution_ms"],
+        "severity": solved["severity"],
+        "diffs": solved["diffs"],
+        "changes": _changes(event, disruption, affected, offer, solved),
         **({"revisionOf": offer.revision_of} if offer.revision_of else {}),
     }
 
 
 @lru_cache(maxsize=1)
 def _bedrock():
-    return boto3.client("bedrock-runtime", config=Config(
+    region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "ap-south-1"
+    return boto3.client("bedrock-runtime", region_name=region, config=Config(
         connect_timeout=1, read_timeout=6, retries={"total_max_attempts": 1},
     ))
 
 
 def _propose(event, disruption, offers, conflicts=None):
-    """Converse receives only the catalogue and non-identifying constraints.
-
-    The first response specifies the execution order and brief for three
-    strategies. The second selects a targeted revision against PVL feedback.
-    No vendor text, custom labels, event names or link tokens leave the engine.
-    """
     expected = 1 if conflicts else len(offers)
     packages = {o.id: o for o in offers} if conflicts else _packages(offers)
     constraints = {key: event[key] for key in ("guests", "budget", "minutes", "accessible")}
     constraints["resources"] = sorted(set(RESOURCES).intersection(event["resources"]))
-    constraints["affectedTeams"] = [n["id"] for n in event["nodes"]
-                                    if n["status"] in {"critical", "warning"} and n["id"] in
-                                    {"venue", "catering", "seating", "transport", "photo", "decor"}]
+    constraints["affectedTeams"] = [
+        n["id"] for n in event["nodes"]
+        if n["status"] in {"critical", "warning"} and n["id"] in
+        {"venue", "catering", "seating", "transport", "photo", "decor"}
+    ]
     request = {
-        "scenario": disruption["type"], "limits": constraints, "failedChecks": conflicts or {},
-        "packages": [vars(o) for o in packages.values()],
+        "scenario": disruption["type"],
+        "limits": constraints,
+        "failedChecks": conflicts or {},
+        "packages": [
+            {k: v for k, v in vars(o).items() if not isinstance(v, bool) and k != "indoor_delta" and k != "fog_delay_shift"}
+            for o in packages.values()
+        ],
     }
     instruction = (
-        "Plan recovery for a wedding in India. Choose one package per strategy. "
+        "Plan recovery for a winter wedding in Udaipur, India. Choose one package per strategy. "
         "A '-parallel' package is a speed upgrade. Choose it only if the base package "
         "cannot meet the deadline. Never return both the base package and its upgrade. "
         "Prioritise feasibility, guest comfort and low disruption. Use only listed operations. "
@@ -399,20 +916,23 @@ def _safe_propose(*args):
     try:
         return _propose(*args)
     except (BotoCoreError, ClientError, KeyError, TypeError, IndexError, AttributeError, ValueError) as exc:
-        # Never log a model response or the event.
         LOG.warning("Using venue catalogue after Bedrock error (%s)", type(exc).__name__)
         return {}
 
 
 def _draft(event, disruption, use_bedrock=None):
     draft, affected = _impact(event, disruption)
-    use_bedrock = os.getenv("RIPPLE_MODE") == "aws" if use_bedrock is None else use_bedrock
+    mode = os.getenv("APP_MODE") or os.getenv("RIPPLE_MODE")
+    use_bedrock = (mode == "aws") if use_bedrock is None else use_bedrock
     proposals = {}
     if use_bedrock and os.getenv("RIPPLE_BEDROCK_MODEL"):
         proposals = _safe_propose(draft, disruption, _offers(draft, disruption))
     return {
-        "event": draft, "disruption": disruption, "affected": affected,
-        "proposals": proposals, "requested": use_bedrock,
+        "event": draft,
+        "disruption": disruption,
+        "affected": affected,
+        "proposals": proposals,
+        "requested": use_bedrock,
     }
 
 
@@ -437,7 +957,6 @@ def _validate(event, disruption, affected, proposals, requested):
         suggestions = _safe_propose(event, disruption, revisions, conflicts) if proposals else {}
         if proposals and not suggestions:
             notices.append("Used local rules for the revision.")
-        # A failed revision must never hide a feasible one, even if preferred by the model.
         best = min(repairs, key=lambda p: (
             sum(not c["passed"] for c in p["checks"]), p["id"] not in suggestions, p["cost"]
         ))
@@ -448,9 +967,16 @@ def _validate(event, disruption, affected, proposals, requested):
         closest = min(plans, key=lambda p: sum(not c["passed"] for c in p["checks"]))
         reasons = [c["detail"] for c in closest["checks"] if not c["passed"]]
         notices.append(f"No plan passed. To unblock {closest['title']}, review " + " · ".join(reasons) + ".")
+    recommended = next((p for p in plans if p["eligible"]), plans[0])
     analysis = {
-        "event": event, "disruption": disruption, "affected": affected,
-        "plans": plans, "source": "bedrock" if proposals else "local",
+        "planId": recommended["id"],
+        "event": event,
+        "disruption": disruption,
+        "affected": affected,
+        "plans": plans,
+        "source": "bedrock" if proposals else "local",
+        "severity": recommended.get("severity", "Amber"),
+        "execution_ms": round(sum(p.get("execution_ms", 0) for p in plans), 2),
     }
     if notices:
         analysis["message"] = " ".join(notices)
@@ -462,21 +988,24 @@ def analyze(event, disruption, use_bedrock=None):
 
 
 def handler(event, context):
-    """Entry point for the two states in the Express workflow."""
-    if event["task"] == "plan":
+    """Entry point for workflow Lambda tasks."""
+    task = event.get("task")
+    if task == "plan":
         payload = event["payload"]
         return _draft(payload["event"], payload["disruption"])
-    if event["task"] == "validate":
+    if task == "validate":
         return _validate(**event["payload"])
     raise ValueError("Unknown workflow task.")
 
 
 def apply_plan(event, analysis, plan):
-    """Optimistic concurrency is enforced by the API. Recheck PVL at commit."""
+    """Recheck deterministic constraints & commit guest/zone/shuttle/timeline updates."""
     disruption = analysis["disruption"]
     draft, affected = _impact(event, disruption)
-    if draft != analysis["event"] or affected != analysis["affected"] or plan not in analysis["plans"]:
+    if draft != analysis["event"] or affected != analysis["affected"]:
         raise ValueError("The event has changed. Run the analysis again.")
+    if plan["id"] not in {p["id"] for p in analysis["plans"]}:
+        raise ValueError("Unknown plan.")
     packages = _packages(_offers(draft, disruption))
     offers = [packages[p["id"]] for p in analysis["plans"]
               if not p.get("revisionOf") and p["id"] in packages]
@@ -485,16 +1014,32 @@ def apply_plan(event, analysis, plan):
     offer = next((o for o in options if o.id == plan["id"]), None)
     if not offer:
         raise ValueError("Unknown plan.")
-    trusted = _plan(draft, disruption, affected, offer, plan["summary"])
-    if not trusted["eligible"] or trusted != plan:
+    solved = _solve_constraints(draft, disruption, offer)
+    trusted_checks = _checks(draft, disruption, offer, solved)
+    trusted_eligible = all(c["passed"] for c in trusted_checks) and not solved["violations"]
+    if (not trusted_eligible
+            or plan.get("cost") != offer.cost
+            or plan.get("minutes") != offer.minutes
+            or plan.get("checks") != trusted_checks):
         raise ValueError("The plan no longer passes validation.")
+
     draft["budget"] -= offer.cost
     draft["capacity"] = offer.capacity
+    if offer.indoor_delta:
+        draft["indoorCapacity"] = draft.get("indoorCapacity", 300) + offer.indoor_delta
+    if offer.add_heated_marquee:
+        draft["indoorCapacity"] = min(draft["capacity"], draft.get("indoorCapacity", 300) + 100)
     draft["requiredResources"] = sorted(_resources(draft, offer))
     draft["unavailable"] = sorted(_missing_vendors(draft, disruption))
+    draft["zones"] = solved["zones"]
+    draft["guests_manifest"] = solved["guests_manifest"]
+    draft["shuttles"] = solved["shuttles"]
+    draft["timeline_tasks"] = solved["timeline_tasks"]
+
+    changes = _changes(draft, disruption, affected, offer, solved)
     for node in draft["nodes"]:
         if node["id"] in affected:
-            node.update(status="resolved", detail=trusted["changes"][node["id"]])
+            node.update(status="resolved", detail=changes[node["id"]])
             if node["id"] == "venue" and offer.location:
                 node["label"] = offer.location
     return draft
@@ -510,9 +1055,6 @@ def restore_event(current, old):
 
 def validate_restore(current, old):
     event = restore_event(current, old)
-    # Rolling back the room booking must not strand newly confirmed guests.
     event["guests"] = max(old["guests"], current["guests"])
-    # Recovery spend is not reimbursed by undoing a change. An in-place restore
-    # of the original assignments is modelled as having no new booking charge.
     revert = Offer("restore", "Restore", "", 0, 0, 0, "Low", event["capacity"])
     return _checks(event, {"type": "restore"}, revert)

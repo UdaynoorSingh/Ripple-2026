@@ -1,8 +1,8 @@
 import { useState } from 'react';
-import { History, ChevronRight, ShieldCheck } from 'lucide-react';
+import { History, ChevronRight, ShieldCheck, Clock3, ArrowRight } from 'lucide-react';
 import { api, stamp, money } from '../lib/api';
 import type { Actions, Check, State, Version, EventPlan } from '../lib/types';
-import { Modal, Checks } from './Shared';
+import { Modal, Checks, Badge } from './Shared';
 function compare(previous: EventPlan, current: EventPlan) {
   const result: string[][] = [];
   const fields = [
@@ -67,8 +67,53 @@ export default function Timeline({ state, busy, setState, run, notify }: Actions
         close();
       } else validate(response.checks);
     });
+  const tasks = state.event.timeline_tasks || [];
+  const pendingShifts =
+    state.analysis?.plans.find((p) => p.eligible)?.diffs?.timeline_shifts || [];
+
   return (
-    <section className="card">
+    <>
+      {tasks.length > 0 && (
+        <section className="card">
+          <div className="panel-title">
+            <div>
+              <h2>Ceremony dependency timeline</h2>
+              <p className="muted mt-1">
+                Coupled tasks propagate delays automatically along dependency edges.
+              </p>
+            </div>
+            <Clock3 />
+          </div>
+          <div className="row-list">
+            {tasks.map((task) => {
+              const shift = pendingShifts.find((s) => s.id === task.id);
+              const badgeStatus = shift ? 'warning' : task.status;
+              return (
+                <div key={task.id}>
+                  <span className="avatar">{task.start_time}</span>
+                  <div className="grow">
+                    <b>{task.title}</b>
+                    <p className="muted">
+                      {task.duration_min} min ·{' '}
+                      {task.depends_on.length
+                        ? 'Depends on: ' + task.depends_on.join(', ')
+                        : 'Root arrival cue'}
+                    </p>
+                    {shift && (
+                      <p className="mt-1 flex items-center gap-1" style={{ color: '#915509' }}>
+                        Pending shift: {shift.before_time} <ArrowRight size={13} />{' '}
+                        <b>{shift.after_time} IST</b> (+{shift.shift_min}m)
+                      </p>
+                    )}
+                  </div>
+                  <Badge status={badgeStatus} />
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+      <section className="card">
       <div className="panel-title">
         <div>
           <h2>Event history</h2>
@@ -181,5 +226,6 @@ export default function Timeline({ state, busy, setState, run, notify }: Actions
         </Modal>
       )}
     </section>
+    </>
   );
 }

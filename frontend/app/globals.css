@@ -547,9 +547,9 @@ span {
   --text: #a33132;
 }
 .resolved {
-  --tint: #5391e4;
-  --soft: #e9f2ff;
-  --text: #3168b7;
+  --tint: #159566;
+  --soft: #e3f6eb;
+  --text: #137652;
 }
 .dot {
   display: inline-block;
@@ -742,7 +742,8 @@ span {
   background: #bd4742;
 }
 .root-node.resolved {
-  background: #2f70b6;
+  background: #0d8259;
+  border-color: #0d8259;
 }
 .root-node:not(.ok) .dot {
   background: white;
@@ -1906,5 +1907,197 @@ summary {
     width: 33px;
     height: 33px;
     font-size: 12px;
+  }
+}
+
+/* Winter Hacks Upgrades: Health Strip, Quick Triggers, Strands Trace, Guest Pass */
+.health-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+.health-pill {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  padding: 14px 18px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: white;
+  box-shadow: 0 2px 5px #1d383606;
+  text-align: left;
+}
+.health-pill .pill-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  flex: none;
+}
+.health-pill.Green {
+  border-color: #bee5d3;
+  background: linear-gradient(135deg, #ffffff 0%, #f1fbf6 100%);
+}
+.health-pill.Green .pill-dot {
+  background: #159566;
+  box-shadow: 0 0 0 4px #15956622;
+}
+.health-pill.Amber {
+  border-color: #f3d7a3;
+  background: linear-gradient(135deg, #ffffff 0%, #fff8eb 100%);
+}
+.health-pill.Amber .pill-dot {
+  background: #e39a2f;
+  box-shadow: 0 0 0 4px #e39a2f24;
+}
+.health-pill.Red {
+  border-color: #f5c3bf;
+  background: linear-gradient(135deg, #ffffff 0%, #fff3f2 100%);
+}
+.health-pill.Red .pill-dot {
+  background: #dc4a44;
+  box-shadow: 0 0 0 4px #dc4a4424;
+}
+.health-pill b {
+  display: block;
+  font-size: 14px;
+  color: var(--ink);
+}
+.health-pill small {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+}
+.health-pill .pill-tag {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 4px 9px;
+  border-radius: 99px;
+}
+.health-pill.Green .pill-tag {
+  background: #dff4ea;
+  color: #137652;
+}
+.health-pill.Amber .pill-tag {
+  background: #fff0d4;
+  color: #915509;
+}
+.health-pill.Red .pill-tag {
+  background: #fee6e4;
+  color: #a33132;
+}
+
+.winter-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 35px;
+  padding: 6px 11px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  font-weight: 620;
+  border: 1px solid #d5e2e1;
+  background: #f8fbfb;
+  color: #1d4340;
+}
+.trigger-btn:hover:not(:disabled) {
+  background: #e9f6f2;
+  border-color: var(--brand);
+  color: var(--brand);
+}
+.trigger-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+.strands-box {
+  background: linear-gradient(135deg, #f6fbf9 0%, #eef6f9 100%);
+  border: 1px solid #cfe4df;
+  border-radius: 14px;
+  padding: 18px 20px;
+}
+.trace-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.trace-step {
+  background: white;
+  border: 1px solid #dbe7e5;
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.trace-step code {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--brand);
+}
+.trace-step p {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 4px;
+}
+
+.diff-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.diff-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.diff-table th,
+.diff-table td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.diff-table th {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.pass-shell {
+  max-width: 460px;
+  margin: 0 auto;
+}
+.pass-card {
+  border-radius: 20px;
+  border: 1px solid #d5e3e0;
+  background: linear-gradient(165deg, #ffffff 0%, #f3faf7 100%);
+  padding: 22px;
+  box-shadow: 0 12px 30px #0f3a3612;
+}
+.warm-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 650;
+}
+.warm-badge.indoor {
+  background: #e1f6eb;
+  color: #12714f;
+}
+.warm-badge.outdoor {
+  background: #fff1d8;
+  color: #915509;
+}
+
+@media (max-width: 960px) {
+  .health-strip,
+  .trace-steps,
+  .diff-grid {
+    grid-template-columns: 1fr;
   }
 }

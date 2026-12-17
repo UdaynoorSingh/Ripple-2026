@@ -61,6 +61,9 @@ export const labels = {
   assistance: 'Help requested',
 };
 export const disruptionName = {
+  fog_delay: 'Fog delay (Shatabdi 12013)',
+  cold_wave: 'Cold wave (< 8°C)',
+  vip_surge: '+25 VIP RSVPs',
   rain: 'Heavy rainfall',
   fog: 'Dense fog',
   guests: 'Extra guests',

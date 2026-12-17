@@ -23,6 +23,9 @@ import {
   CircleCheck,
   ChevronRight,
   LifeBuoy,
+  CloudFog,
+  ThermometerSnowflake,
+  UserPlus,
   type LucideIcon,
 } from 'lucide-react';
 import type { Page, Actions, State, Disruption, Analysis } from '../lib/types';
@@ -165,10 +168,24 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
     if (location.hash.slice(1) !== slug(p)) location.hash = slug(p);
     window.scrollTo(0, 0);
   };
-  const report = (sim = false, d: Disruption = { type: 'rain' }) => {
+  const report = (sim = false, d: Disruption = { type: 'cold_wave' }) => {
     close();
     openMenu(false);
     setScenario({ simulate: sim, disruption: d });
+  };
+  const triggerWinter = (disruption: Disruption) => {
+    close();
+    openMenu(false);
+    void run(async () => {
+      await api<Analysis>('/disrupt', {
+        disruption,
+        revision: state?.revision,
+        simulate: false,
+      });
+      await reload();
+      go('Recovery plans');
+      notify(`Triaged ${disruptionName[disruption.type]} via Strands Agent & Constraint Solver`);
+    });
   };
   if (!state)
     return error ? (
@@ -182,7 +199,7 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
     ) : (
       <Splash />
     );
-  const actions: Actions = { state, setState, go, report, run, busy, reload, notify };
+  const actions: Actions = { state, setState, go, report, triggerWinter, run, busy, reload, notify };
   const { analysis, event, weather } = state;
   const sim = page === 'Simulation lab';
   const current = sim ? simulation : analysis;
@@ -195,34 +212,32 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
   const guide: [string, string, boolean, () => void][] = [
     [
       'Map the event',
-      'Explore how seating, catering, decor and transport depend on the venue.',
+      'Explore the 300-guest Udaipur graph across Hall-A/B (indoor heated) and Lawns.',
       true,
       () => go('Ripple graph'),
     ],
     [
-      'Report heavy rain',
-      'Trace affected arrangements. A simulation leaves the event untouched.',
+      'Trigger a winter disruption',
+      'Use any 1-click winter trigger in the header (Fog Delay, Cold Wave 5°C, or +25 VIPs).',
       !!analysis || state.versions.some((v) => v.plan),
-      () => report(),
+      () => triggerWinter({ type: 'cold_wave', amount: 5 }),
     ],
     [
-      'Validate a plan',
-      'Review the capacity failure for the indoor hall. Compare the revised plan and approve an eligible option.',
+      'Review Strands & Approve',
+      'Inspect the Strands Agent trace, Before/After diffs, and click Approve & Broadcast via SNS.',
       state.versions.some((v) => v.plan),
       () => go('Recovery plans'),
     ],
     [
-      'Open a vendor link',
-      'Create a private link for a stakeholder, then open their portal.',
-      state.stakeholders.some((s) => s.expiresAt),
+      'Open Live Guest QR Pass',
+      'Check Dadi Maa (G001) moved indoors near exit and tap I’ve Landed / Need Assistance.',
+      state.event.guests_manifest?.some((g) => g.checked_in || g.needs_assistance) ?? false,
       () => go('Stakeholders'),
     ],
     [
-      'Check the response',
-      'Accept the update in the portal and return to the event team.',
-      state.stakeholders.some((s) =>
-        s.history.some((h) => h.version === state.version && h.version > 1),
-      ),
+      'Check vendor links',
+      'Create a private link for Catering or Transport to collect acknowledgements.',
+      state.stakeholders.some((s) => s.expiresAt),
       () => go('Stakeholders'),
     ],
   ];
@@ -314,6 +329,50 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
             <h1>{page}</h1>
           </div>
           <div className="head-actions">
+            <div className="winter-bar hidden xl:flex">
+              <button
+                className="trigger-btn"
+                disabled={busy}
+                onClick={() =>
+                  triggerWinter({
+                    type: 'fog_delay',
+                    amount: 115,
+                    note: 'Dense Udaipur fog delayed Shatabdi 12013 by +115 minutes.',
+                  })
+                }
+              >
+                <CloudFog />
+                <span>Simulate Fog Delay (Train +115m)</span>
+              </button>
+              <button
+                className="trigger-btn"
+                disabled={busy}
+                onClick={() =>
+                  triggerWinter({
+                    type: 'cold_wave',
+                    amount: 5,
+                    note: 'Cold wave dropped outdoor lawn temperature to 5°C (<8°C).',
+                  })
+                }
+              >
+                <ThermometerSnowflake />
+                <span>Simulate Cold Wave (Temp → 5°C)</span>
+              </button>
+              <button
+                className="trigger-btn"
+                disabled={busy}
+                onClick={() =>
+                  triggerWinter({
+                    type: 'vip_surge',
+                    amount: 25,
+                    note: '+25 late VIP RSVPs confirmed for evening ceremonies.',
+                  })
+                }
+              >
+                <UserPlus />
+                <span>Simulate +25 VIP RSVPs</span>
+              </button>
+            </div>
             <button className="btn sim-btn" aria-label="Simulate" onClick={() => report(true)}>
               <FlaskConical />
               <span>Simulate</span>
@@ -337,6 +396,50 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
           </div>
         </header>
         <main className="content" key={page}>
+          <div className="winter-bar xl:hidden">
+            <button
+              className="trigger-btn"
+              disabled={busy}
+              onClick={() =>
+                triggerWinter({
+                  type: 'fog_delay',
+                  amount: 115,
+                  note: 'Dense Udaipur fog delayed Shatabdi 12013 by +115 minutes.',
+                })
+              }
+            >
+              <CloudFog />
+              <span>Simulate Fog Delay (Train +115m)</span>
+            </button>
+            <button
+              className="trigger-btn"
+              disabled={busy}
+              onClick={() =>
+                triggerWinter({
+                  type: 'cold_wave',
+                  amount: 5,
+                  note: 'Cold wave dropped outdoor lawn temperature to 5°C (<8°C).',
+                })
+              }
+            >
+              <ThermometerSnowflake />
+              <span>Simulate Cold Wave (Temp → 5°C)</span>
+            </button>
+            <button
+              className="trigger-btn"
+              disabled={busy}
+              onClick={() =>
+                triggerWinter({
+                  type: 'vip_surge',
+                  amount: 25,
+                  note: '+25 late VIP RSVPs confirmed for evening ceremonies.',
+                })
+              }
+            >
+              <UserPlus />
+              <span>Simulate +25 VIP RSVPs</span>
+            </button>
+          </div>
           {page === 'Overview' && <Overview {...actions} />}
           {page === 'Ripple graph' && (
             <>

@@ -47,7 +47,7 @@ const compactLayout: Record<string, [number, number]> = {
   power: [518, 432],
 };
 const fit: FitViewOptions = { padding: 0.095, maxZoom: 1.18, minZoom: 0.22 };
-const statusColors = { ok: '#9ebbb7', critical: '#dc6a63', warning: '#dda44a', resolved: '#70a3e5' };
+const statusColors = { ok: '#9ebbb7', critical: '#dc6a63', warning: '#dda44a', resolved: '#159566' };
 type MapNode = Node<{ arr: Arrangement }, 'arrangement'>;
 
 function Item({ data: { arr } }: NodeProps<MapNode>) {

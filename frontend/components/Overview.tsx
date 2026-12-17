@@ -16,9 +16,13 @@ import {
   CircleDollarSign,
   Timer,
   Waypoints,
+  ThermometerSnowflake,
+  Flame,
+  TrainFront,
+  Utensils,
 } from 'lucide-react';
 import { prettyDate, clock, api, money, disruptionName, labels } from '../lib/api';
-import type { Actions } from '../lib/types';
+import type { Actions, EventHealth, HealthPill } from '../lib/types';
 import Graph from './Graph';
 import { Avatar } from './Shared';
 
@@ -79,7 +83,53 @@ function ForecastArt({ rain }: { rain: boolean }) {
     </svg>
   );
 }
-export function WeatherWatch({ state, run, busy, reload, report, notify }: Actions) {
+
+export function HealthStrip({ state, go }: Actions) {
+  const fallback: EventHealth = {
+    seating_heaters: {
+      label: 'Seating & Heaters',
+      status: state.analysis ? 'Red' : 'Green',
+      detail: `${state.event.indoorCapacity} indoor heated seats`,
+    },
+    guest_arrivals: {
+      label: 'Guest Arrivals',
+      status: state.analysis ? 'Amber' : 'Green',
+      detail: `${state.event.guests} guests · Shatabdi 12013 tracked`,
+    },
+    catering_shuttles: {
+      label: 'Catering & Shuttles',
+      status: state.analysis ? 'Amber' : 'Green',
+      detail: '12-seat shuttle fleet & 4 winter counters',
+    },
+  };
+  const health = state.health || fallback;
+  const items: [HealthPill, () => void, React.ReactNode][] = [
+    [health.seating_heaters, () => go('Ripple graph'), <Flame size={18} key="f" />],
+    [health.guest_arrivals, () => go('Stakeholders'), <TrainFront size={18} key="t" />],
+    [
+      health.catering_shuttles,
+      () => go(state.analysis ? 'Recovery plans' : 'Timeline'),
+      <Utensils size={18} key="u" />,
+    ],
+  ];
+  return (
+    <section className="health-strip" aria-label="Live event health">
+      {items.map(([pill, onClick, icon]) => (
+        <button key={pill.label} className={'health-pill ' + pill.status} onClick={onClick}>
+          <span className="pill-dot" />
+          <span className="tile">{icon}</span>
+          <div>
+            <b>{pill.label}</b>
+            <small>{pill.detail}</small>
+          </div>
+          <span className="pill-tag">{pill.status}</span>
+        </button>
+      ))}
+    </section>
+  );
+}
+
+export function WeatherWatch({ state, run, busy, reload, triggerWinter, notify }: Actions) {
   const w = state.weather;
   const refresh = () =>
     run(async () => {
@@ -91,7 +141,7 @@ export function WeatherWatch({ state, run, busy, reload, report, notify }: Actio
   return (
     <section className="card weather">
       <div className="flex justify-between items-center">
-        <h2>Weather watch</h2>
+        <h2>Udaipur weather watch</h2>
         <button
           className="icon-btn"
           onClick={refresh}
@@ -110,12 +160,12 @@ export function WeatherWatch({ state, run, busy, reload, report, notify }: Actio
             <strong>{w.description}</strong>
             <span className="rain">
               <Droplets size={15} />
-              {w.rain}% chance of rain
+              {w.rain}% precip · {w.stale ? 'Stale snapshot' : 'Fresh'}
             </span>
           </div>
           <div className="source">
             {w.source === 'demo' ? (
-              'Sample forecast'
+              'Sample winter forecast'
             ) : (
               <>
                 <a href="https://open-meteo.com/" target="_blank" rel="noreferrer">
@@ -134,9 +184,19 @@ export function WeatherWatch({ state, run, busy, reload, report, notify }: Actio
         </p>
       )}
       {w ? (
-        <button className="btn weather-btn" onClick={() => report(true, { type: 'rain' })}>
-          <FlaskConical />
-          Simulate rain impact
+        <button
+          className="btn weather-btn"
+          disabled={busy}
+          onClick={() =>
+            triggerWinter({
+              type: 'cold_wave',
+              amount: 5,
+              note: 'Cold wave dropped Udaipur lawn temp to 5°C (<8°C safety threshold).',
+            })
+          }
+        >
+          <ThermometerSnowflake />
+          Simulate Cold Wave (5°C)
           <ArrowRight />
         </button>
       ) : (
@@ -148,16 +208,18 @@ export function WeatherWatch({ state, run, busy, reload, report, notify }: Actio
     </section>
   );
 }
+
 export function Active({ state, go }: Actions) {
   const a = state.analysis;
   return a ? (
     <div className="alert-bar">
       <span>
         <CircleAlert />
-        <b>{disruptionName[a.disruption.type]}</b> · {a.affected.length} arrangements affected
+        <b>{disruptionName[a.disruption.type]}</b> · {a.affected.length} arrangements affected ·{' '}
+        {a.agent?.source === 'strands-bedrock' ? 'Strands + Bedrock' : 'Strands + Deterministic Solver'}
       </span>
       <button className="text-btn" onClick={() => go('Recovery plans')}>
-        Review plans <ArrowRight />
+        Review & Approve <ArrowRight />
       </button>
     </div>
   ) : null;
@@ -175,6 +237,7 @@ export default function Overview(props: Actions) {
   );
   return (
     <>
+      <HealthStrip {...props} />
       <section className="hero">
         <div className="hero-art" />
         <button
@@ -188,7 +251,7 @@ export default function Overview(props: Actions) {
         <div className="hero-copy">
           <div className={'badge ' + (hasAlert ? 'warning' : 'ok')}>
             <i className="dot" />
-            {hasAlert ? 'Needs attention' : 'On track'}
+            {hasAlert ? 'Disruption triage active' : 'All constraints green'}
           </div>
           <h1>{event.name}</h1>
           <div className="meta">
@@ -202,7 +265,7 @@ export default function Overview(props: Actions) {
             </span>
             <span>
               <Users />
-              {event.guests.toLocaleString('en-IN')} guests
+              {event.guests.toLocaleString('en-IN')} guests ({event.indoorCapacity} indoor heated)
             </span>
           </div>
         </div>
@@ -221,7 +284,7 @@ export default function Overview(props: Actions) {
             <div className="flex justify-between items-center">
               <h2>Stakeholders</h2>
               <button className="text-btn" onClick={() => go('Stakeholders')}>
-                View all <ArrowUpRight />
+                View all & QR Pass <ArrowUpRight />
               </button>
             </div>
             <div className="progress-text">
@@ -274,7 +337,7 @@ export default function Overview(props: Actions) {
         <button onClick={() => go('Event builder')}>
           <CircleDollarSign />
           <div>
-            <span>Recovery budget</span>
+            <span>Recovery reserve</span>
             <b>{money(event.budget)}</b>
           </div>
         </button>

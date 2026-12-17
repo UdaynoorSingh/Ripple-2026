@@ -37,11 +37,42 @@ def _timestamp():
 
 
 def demo_weather():
-    """An explicit rehearsal scenario. Never substitute it for a failed request."""
+    """An explicit winter rehearsal scenario. Never substitute it for a failed request."""
     return {
-        "temperature": 22, "rain": 85, "description": "Heavy rain expected",
-        "source": "demo", "updatedAt": _timestamp(),
+        "temperature": 11,
+        "rain": 20,
+        "description": "Winter fog advisory",
+        "location": "Udaipur, Rajasthan",
+        "source": "demo",
+        "updatedAt": _timestamp(),
+        "stale": False,
     }
+
+
+def is_stale(forecast: dict | None, max_age_minutes: int = 45) -> bool:
+    """Return True when a weather snapshot is missing or older than max_age_minutes."""
+    if not forecast or not forecast.get("updatedAt"):
+        return True
+    try:
+        updated = datetime.fromisoformat(forecast["updatedAt"])
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - updated) > timedelta(minutes=max_age_minutes)
+    except ValueError:
+        return True
+
+
+def fetch_weather_with_fallback(event: dict, prior: dict | None = None) -> dict:
+    """Fetch live Open-Meteo weather, falling back gracefully to prior/demo with staleness flag."""
+    try:
+        live = fetch_weather(event)
+        live["stale"] = False
+        return live
+    except WeatherError as exc:
+        fallback = dict(prior) if prior else demo_weather()
+        fallback["stale"] = True
+        fallback["fallbackReason"] = str(exc)
+        return fallback
 
 
 def _get(url, **params):
@@ -104,7 +135,7 @@ def fetch_weather(event: dict) -> dict:
         return {
             "temperature": temperature, "rain": rain, "description": description,
             "location": ", ".join(filter(None, (place["name"], place.get("admin1")))),
-            "source": "live", "updatedAt": _timestamp(),
+            "source": "live", "updatedAt": _timestamp(), "stale": False,
         }
     except (AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
         raise WeatherError("Open-Meteo has no usable forecast for this event yet.") from exc

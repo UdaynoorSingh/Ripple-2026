@@ -5,3 +5,4 @@ mangum==0.22.0
 networkx==3.6.1
 boto3==1.45.2
 httpx==0.28.1
+strands-agents>=0.1.0

@@ -2,80 +2,95 @@
 
 **One change. Every consequence handled.**
 
-An event organiser has three hours before a 500-guest winter wedding in Udaipur. Heavy rain makes the lawn unusable, and the indoor hall seats 350. Ripple follows the event’s dependencies, compares alternatives, blocks infeasible plans and keeps each vendor’s original link up to date.
+Built by **Team_Forge (TNHD25)** for **AWS × WeMakeDevs Winter Hacks (Dec 17–20, 2026)**.
+
+Ripple is a zero-onboarding **Winter Event Disruption & Recovery Orchestrator** for a **300-guest North Indian winter wedding in Udaipur**. Dense winter fog delays *Shatabdi 12013*, sudden cold waves drop outdoor lawn temperatures below 8°C (e.g. 5°C), or +25 late VIP RSVPs arrive—triggering cascading failures across heated indoor seating, elderly/wheelchair exit access, 12-seat shuttle waves, and catering prep.
 
 ![Ripple wedding dashboard](docs/overview.webp)
 
-## Run on your computer
+## Architecture
 
-1. Extract the entire Ripple folder and open a terminal inside it.
-2. Use Python 3.12 with the standard venv and pip modules. The downloadable copy includes a built frontend. A fresh Git checkout also needs Node.js 22 or 24 and npm.
-3. Run the appropriate command. The launcher creates a private .venv and installs dependencies on first use. You’ll need internet access for that installation.
+```
++---------------------------+        HTTPS / JWT        +-----------------------------------+
+|  Next.js Static Frontend  | ------------------------> |  Amazon API Gateway (HTTP API v2) |
+|  (Amplify / Local Static) |                           +-----------------------------------+
+|  - Top Health Strip       |                                             |
+|  - 1-Click Winter Triggers|                                             v
+|  - Ripple DAG & Timeline  |                           +-----------------------------------+
+|  - Strands Trace & Diffs  |                           |    AWS Lambda (main.handler)      |
+|  - Live Guest Mobile Pass |                           |    FastAPI + Mangum + Strands SDK |
++---------------------------+                           +-----------------------------------+
+                                                            |          |           |       |
+                   +----------------------------------------+          |           |       +------------------+
+                   |                                                   |           |                          |
+                   v                                                   v           v                          v
++-------------------------------------+              +-------------------+  +-------------+    +-------------------------+
+| Deterministic Solver (engine.py)    |              | Amazon Bedrock +  |  | Amazon SNS  |    | Amazon DynamoDB         |
+| <200ms Hard-Constraint Verification |              | Strands Agent     |  | Targeted    |    | RippleStateTable        |
+| - Elderly/Wheelchair Indoor <8°C    |              | - fetch_event...  |  | Alerts      |    | ConditionExpression CAS |
+| - Rival exclude_pairs               |              | - solve_const...  |  +-------------+    +-------------------------+
+| - 12-seat shuttles + 20m fog buffer |              | - draft_packets   |                                    |
++-------------------------------------+              +-------------------+                                    v
+                                                                       |                         +-------------------------+
+                                                                       +-----------------------> | AWS Step Functions        |
+                                                                       |   StartExecution &      | RippleApprovalFlow        |
+                                                                       |   SendTaskSuccess       | (.waitForTaskToken Gate)  |
+                                                                       +-----------------------> +-------------------------+
+                                                                                                              |
+                                                                                                              v
+                                                                                                 +-------------------------+
+                                                                                                 | Amazon S3               |
+                                                                                                 | Manifests & Documents   |
+                                                                                                 +-------------------------+
+```
 
-| System | Command |
-| --- | --- |
-| Windows | `py -3.12 run.py` |
-| macOS or Linux | `python3 run.py` |
+## Run locally (`APP_MODE=local`)
 
-Once the server starts, open **http://127.0.0.1:3000**. Stop with Ctrl+C. Use `--port 3100` if 3000 is busy, or `--rebuild` after editing the frontend. On a machine with Python 3.12 available as `python`, `python run.py` also works.
+1. Ensure Python 3.11+ (3.12 recommended) and Node.js 22+ are installed.
+2. From the repository root:
 
-The local workspace uses one sample organiser, SQLite and a deterministic venue catalogue. No AWS login is required. Keep local mode private and use sample data. The optional forecast refresh sends a city and coordinates to Open-Meteo. AWS deployment uses separate storage and a Cognito sign-in. [Follow the AWS guide](docs/AWS.md) to deploy and verify the live integrations.
-
-## Try the wedding demo
-
-| Progress | What to do and what to expect |
-| --- | --- |
-| 1. Understand the event | Open **Ripple graph**. Select **Seating** to inspect the guest and accessibility dependencies. |
-| 2. Rehearse | Choose **Simulate** and **Heavy rainfall**. Two critical and eleven adjustment nodes appear. The approved plan stays unchanged. |
-| 3. Report the disruption | Choose **Use as a report** and **Analyse impact**. Open the comparison. |
-| 4. Verify the constraint | Review **Indoor relocation**. Capacity fails because 500 guests need seats and only 350 are available. Approval is disabled. |
-| 5. Recover | Sort by **Minimum cost**. Review **Split venues** and confirm approval. The first recovery uses ₹25,000 of the ₹60,000 reserve. |
-| 6. Coordinate | In **Stakeholders**, select Catering, create a private link, open it and accept the change. Return and refresh to see the response. Try **Report issue** to trigger a fresh assessment. |
-| 7. Check history | In **Timeline**, compare versions. A restore revalidates the old plan and creates a new version. It preserves prior spending. |
-
-The sidebar’s **Demo guide** tracks the main steps as you work. See the [demo script and submission notes](docs/DEMO.md).
-
-## What is included
-
-| Area | Implementation |
-| --- | --- |
-| Frontend | Next.js, TypeScript, Tailwind CSS, React Flow and self-hosted fonts. View the [components](frontend/components/) or [application entry point](frontend/app/page.tsx). |
-| Impact and recovery | Python, NetworkX, a constrained offer catalogue, deterministic validation and optional Amazon Bedrock Converse. See [engine rules and assumptions](docs/ENGINE.md). |
-| API and memory | FastAPI on Uvicorn locally or Mangum on AWS Lambda. SQLite or DynamoDB with revision checks, history and scoped vendor links. See [API examples](docs/API.md). |
-| Weather and documents | Sample storm for rehearsal, live event-window forecasts from Open-Meteo, PDF/PNG/JPEG attachments on local disk or private S3. |
-| AWS | [SAM template](template.yaml), [Amplify build](amplify.yml), [deployment helper](scripts/deploy_web.py) and [deployment instructions](docs/AWS.md). |
-
-Event times use IST. Each organiser works on one editable event with one active disruption. You can change the venue, date, headcount, budget, teams and resources, and add arrangements and dependencies. Vendor links are bearer credentials. Send them only to their intended recipients. Existing links keep working across approvals, expire eight hours after the event starts and can be revoked. Link creation does not automatically send an email or WhatsApp message.
-
-The sample wedding, assignments, recovery prices and availability assumptions are illustrative. Real-world bookings and safety decisions require human confirmation. [Read the known limits](docs/ENGINE.md#assumptions-and-limits).
-
-## Develop and verify
-
-With a Python virtual environment active, install the backend packages and run the tests from the repository root.
+```powershell
+# Windows
+python run.py
+```
 
 ```sh
-python -m pip install -r backend/requirements-dev.txt
-python -m pytest -q backend/tests
-npm --prefix frontend ci
+# macOS / Linux
+python3 run.py
+```
+
+Open **http://127.0.0.1:3000** once the server starts. Local mode uses SQLite CAS persistence (`.ripple/ripple.sqlite3`), deterministic Strands local triage, and simulated/Open-Meteo weather with zero AWS credentials required.
+
+## Deploy to AWS (`ap-south-1`, `APP_MODE=aws`)
+
+```sh
+sam validate --lint
+sam build
+sam deploy --guided --region ap-south-1 --capabilities CAPABILITY_IAM
+```
+
+See [docs/AWS.md](docs/AWS.md) for the full deployment walkthrough, Amplify Hosting setup, and 2:45 live AWS Console demo script.
+
+## 2:45 Hackathon Demo Script
+
+| Time | Action in Ripple | What to Highlight / Live AWS Proof |
+| --- | --- | --- |
+| `0:00–0:25` | Open **Overview** | Top Health Strip (**Seating & Heaters**, **Guest Arrivals**, **Catering & Shuttles**), 300-guest Udaipur seed, Hall-A/B (300 indoor heated) + Lawns, and `Dadi Maa (G001)` on `Lawn-A`. |
+| `0:25–0:55` | Click **`Simulate Cold Wave (Temp → 5°C)`** | Ripple graph turns Red/Amber. Strands Agent runs 3 tools (`fetch_event_state` → `solve_constraints` → `draft_stakeholder_packets`). Solver finishes in <20ms with 0 violations, keeping 180 indoor guests untouched (minimal churn). |
+| `0:55–1:25` | Review **Before vs. After Diffs** & click **`Approve & Broadcast via SNS`** | DynamoDB conditional write (`ConditionExpression`), Step Functions `SendTaskSuccess` resuming `.waitForTaskToken`, S3 manifest export, and SNS targeted alerts. Graph turns **Green** (`Resolved`). |
+| `1:25–1:55` | Open **Stakeholders → Live Guest QR Pass (`G001`)** | Dadi Maa's pass now shows **`Indoor Heated`**, near-exit table in `Hall-A`, and updated alert reason. Tap **"I've Landed"** or **"Need Assistance"** and watch the organizer **Guest Arrivals** health pill update live. |
+| `1:55–2:20` | Click **`Simulate +25 VIP RSVPs`** or **`Simulate Fog Delay (Train +115m)`** | Show `Squeeze into Hall-A & Hall-B Only` **Blocked** by deterministic Capacity check (325 > 300), and 12-seat shuttle limits + 20-min fog buffer shifting *Baraat → Varmala → Dinner*. |
+| `2:20–2:45` | Open **AWS Console (`ap-south-1`)** | Show live **Step Functions** `RippleApprovalFlow` execution history (`.waitForTaskToken` → `SendTaskSuccess`), **DynamoDB** `RippleStateTable` revision & `TASK#` state, **S3** exported manifest JSON, and **CloudWatch Logs**. |
+
+## Verify locally
+
+```sh
+# Backend pytest suite
+.venv\Scripts\python.exe -m pytest -q backend/tests
+
+# Frontend typecheck & static export build
 npm --prefix frontend run typecheck
 npm --prefix frontend run build
 ```
 
-For frontend hot reload, run the API and Next.js in separate terminals.
-
-```sh
-python -m uvicorn main:app --app-dir backend --port 9000 --reload --no-access-log
-npm --prefix frontend run dev
-```
-
-The development server proxies /api to port 9000. Avoid setting any NEXT_PUBLIC_* variables in local mode. Local records and uploads are kept under .ripple/ by default. Point RIPPLE_DB at a new SQLite filename in a fresh directory to rehearse a clean event without overwriting earlier work.
-
-For the optional browser smoke test, use a local frontend build and Chromium. The test starts a temporary database and independent server.
-
-```sh
-python -m pip install playwright
-python -m playwright install chromium
-python scripts/test_browser.py
-```
-
-Further checks and deployment limitations are recorded in [verification notes](docs/VERIFICATION.md). Read [credits and licences](docs/CREDITS.md) before publishing a repository.
+See [docs/CREDITS.md](docs/CREDITS.md) for AI tooling disclosure and open-source notices.

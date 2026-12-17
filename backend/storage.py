@@ -26,17 +26,25 @@ class StorageLimit(Exception):
 
 
 def cloud():
-    # Fail closed on Lambda, even if its mode was accidentally omitted.
-    return os.getenv("RIPPLE_MODE") == "aws" or bool(os.getenv("AWS_LAMBDA_FUNCTION_NAME"))
+    # Support both APP_MODE (local|aws) and legacy RIPPLE_MODE, failing closed on Lambda.
+    mode = (os.getenv("APP_MODE") or os.getenv("RIPPLE_MODE") or "").strip().lower()
+    if mode == "local" and not os.getenv("AWS_LAMBDA_FUNCTION_NAME"):
+        return False
+    return mode == "aws" or bool(os.getenv("AWS_LAMBDA_FUNCTION_NAME"))
 
 
-@lru_cache(maxsize=5)
+@lru_cache(maxsize=6)
 def client(service):
-    return boto3.client(service, config=Config(
-        connect_timeout=2,
-        read_timeout=23 if service == "stepfunctions" else 3,
-        retries={"total_max_attempts": 1 if service == "stepfunctions" else 2},
-    ))
+    region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "ap-south-1"
+    return boto3.client(
+        service,
+        region_name=region,
+        config=Config(
+            connect_timeout=2,
+            read_timeout=23 if service == "stepfunctions" else 3,
+            retries={"total_max_attempts": 1 if service == "stepfunctions" else 2},
+        ),
+    )
 
 
 def db_path():
@@ -123,14 +131,56 @@ def save(key, state, revision):
 
 
 def event_keys():
-    """Yield only identifiers for scheduled weather checks."""
+    """Yield only organiser event identifiers for scheduled weather checks."""
     if cloud():
         pager = client("dynamodb").get_paginator("scan")
         for page in pager.paginate(
             TableName=os.environ["RIPPLE_TABLE"], ProjectionExpression="#id", ExpressionAttributeNames={"#id": "id"}
         ):
             for item in page["Items"]:
-                yield item["id"]["S"]
+                key = item["id"]["S"]
+                if not key.startswith("TASK#"):
+                    yield key
     else:
         with database() as conn:
-            yield from (row[0] for row in conn.execute("SELECT id FROM events"))
+            yield from (row[0] for row in conn.execute("SELECT id FROM events WHERE id NOT LIKE 'TASK#%'"))
+
+
+def save_task_token(plan_id: str, organiser_key: str, task_token: str):
+    """Store a Step Functions .waitForTaskToken in the single table."""
+    payload = json.dumps({"organiserKey": organiser_key, "taskToken": task_token}).encode()
+    packed = zlib.compress(payload)
+    item_id = f"TASK#{plan_id}"
+    if cloud():
+        client("dynamodb").put_item(
+            TableName=os.environ["RIPPLE_TABLE"],
+            Item={"id": {"S": item_id}, "revision": {"N": "1"}, "payload": {"B": packed}},
+        )
+        return
+    with database() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO events(id,revision,payload) VALUES(?,1,?)",
+            (item_id, packed),
+        )
+
+
+def pop_task_token(plan_id: str) -> str | None:
+    """Retrieve and consume a stored Step Functions taskToken if present."""
+    item_id = f"TASK#{plan_id}"
+    if cloud():
+        db = client("dynamodb")
+        item = db.get_item(
+            TableName=os.environ["RIPPLE_TABLE"], Key={"id": {"S": item_id}}, ConsistentRead=True
+        ).get("Item")
+        if not item:
+            return None
+        data = json.loads(zlib.decompress(item["payload"]["B"]))
+        db.delete_item(TableName=os.environ["RIPPLE_TABLE"], Key={"id": {"S": item_id}})
+        return data.get("taskToken")
+    with database() as conn:
+        row = conn.execute("SELECT payload FROM events WHERE id=?", (item_id,)).fetchone()
+        if not row:
+            return None
+        conn.execute("DELETE FROM events WHERE id=?", (item_id,))
+        data = json.loads(zlib.decompress(row[0]))
+        return data.get("taskToken")

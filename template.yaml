@@ -1,23 +1,23 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
-Description: Ripple event recovery API, planner, durable event store and Amplify Hosting
+Description: Ripple Winter Hacks (Team_Forge TNHD25) - Event Recovery API, Strands Agent, Step Functions (.waitForTaskToken), DynamoDB, SNS & S3 (ap-south-1)
 
 Parameters:
   BedrockModelId:
     Type: String
     Default: amazon.nova-lite-v1:0
-    Description: A regional Bedrock foundation model ID that supports Converse
+    Description: Regional Amazon Bedrock foundation model ID supporting Converse
     AllowedPattern: '[a-zA-Z0-9.:_-]+'
   WebOrigin:
     Type: String
     Default: ''
-    Description: Optional HTTPS origin for an alternate frontend, without a path or trailing slash
+    Description: Optional HTTPS origin for Amplify or custom frontend, without a trailing slash
     AllowedPattern: '^(https://[a-zA-Z0-9.-]+(:[0-9]+)?|http://localhost:[0-9]+)?$'
   WeatherSchedule:
     Type: String
     Default: ENABLED
     AllowedValues: [ENABLED, DISABLED]
-    Description: Whether to fetch forecasts from Open-Meteo every 30 minutes
+    Description: Fetch Udaipur Open-Meteo forecasts every 30 minutes via EventBridge
 
 Conditions:
   UseWebOrigin: !Not [!Equals [!Ref WebOrigin, '']]
@@ -29,6 +29,7 @@ Globals:
     MemorySize: 512
     Environment:
       Variables:
+        APP_MODE: aws
         RIPPLE_MODE: aws
 
 Resources:
@@ -81,7 +82,7 @@ Resources:
       PreventUserExistenceErrors: ENABLED
       EnableTokenRevocation: true
 
-  EventStore:
+  RippleStateTable:
     Type: AWS::DynamoDB::Table
     DeletionPolicy: RetainExceptOnCreate
     UpdateReplacePolicy: Retain
@@ -117,7 +118,7 @@ Resources:
     Properties:
       Bucket: !Ref Documents
       PolicyDocument:
-        Version: '2012-10-17'
+        Version: '2010-10-17'
         Statement:
           - Effect: Deny
             Principal: '*'
@@ -162,26 +163,34 @@ Resources:
       Timeout: 60
       Environment:
         Variables:
-          RIPPLE_TABLE: !Ref EventStore
+          RIPPLE_TABLE: !Ref RippleStateTable
           RIPPLE_TOPIC_ARN: !Ref Notifications
           RIPPLE_BUCKET: !Ref Documents
           RIPPLE_WORKFLOW_ARN: !Ref RecoveryWorkflow
+          RIPPLE_APPROVAL_FLOW_ARN: !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${AWS::StackName}-approval-flow'
+          RIPPLE_BEDROCK_MODEL: !Ref BedrockModelId
       Policies:
         - Statement:
             - Effect: Allow
-              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:Scan]
-              Resource: !GetAtt EventStore.Arn
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem, dynamodb:Scan]
+              Resource: !GetAtt RippleStateTable.Arn
             - Effect: Allow
               Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
-              Resource: !Sub '${Documents.Arn}/*/documents/*'
+              Resource:
+                - !Sub '${Documents.Arn}/*/documents/*'
+                - !Sub '${Documents.Arn}/*/manifests/*'
             - Effect: Allow
               Action: sns:Publish
               Resource: !Ref Notifications
             - Effect: Allow
-              Action: states:StartSyncExecution
-              Resource: !Ref RecoveryWorkflow
+              Action: [states:StartSyncExecution, states:StartExecution, states:SendTaskSuccess]
+              Resource:
+                - !Ref RecoveryWorkflow
+                - !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${AWS::StackName}-approval-flow'
+            - Effect: Allow
+              Action: bedrock:InvokeModel
+              Resource: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}'
       Events:
-        # Leave OPTIONS to HTTP API's built-in CORS responder.
         OrganiserRead:
           Type: HttpApi
           Properties:
@@ -221,6 +230,24 @@ Resources:
             PayloadFormatVersion: '2.0'
             Auth:
               Authorizer: NONE
+        GuestPassRead:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Path: /api/pass/{guest_id}
+            Method: GET
+            PayloadFormatVersion: '2.0'
+            Auth:
+              Authorizer: NONE
+        GuestPassCheckin:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Path: /api/pass/{guest_id}/checkin
+            Method: POST
+            PayloadFormatVersion: '2.0'
+            Auth:
+              Authorizer: NONE
         Forecast:
           Type: Schedule
           Properties:
@@ -252,7 +279,6 @@ Resources:
             - Effect: Allow
               Action: lambda:InvokeFunction
               Resource: !GetAtt PlannerFunction.Arn
-      # Direct Lambda ARNs return only the function output, without an SDK envelope.
       Definition:
         StartAt: PlanRecovery
         TimeoutSeconds: 23
@@ -270,6 +296,39 @@ Resources:
             Parameters:
               task: validate
               payload.$: '$'
+            End: true
+
+  RippleApprovalFlow:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub '${AWS::StackName}-approval-flow'
+      Type: STANDARD
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !GetAtt ApiFunction.Arn
+      Definition:
+        StartAt: AwaitOrganizerApproval
+        States:
+          AwaitOrganizerApproval:
+            Type: Task
+            Resource: !Sub 'arn:${AWS::Partition}:states:::lambda:invoke.waitForTaskToken'
+            TimeoutSeconds: 86400
+            Parameters:
+              FunctionName: !GetAtt ApiFunction.Arn
+              Payload:
+                task: approval_gate
+                taskToken.$: '$$.Task.Token'
+                planId.$: '$.planId'
+                organiserKey.$: '$.organiserKey'
+            Next: BroadcastConfirmation
+          BroadcastConfirmation:
+            Type: Task
+            Resource: !GetAtt ApiFunction.Arn
+            Parameters:
+              task: commit_broadcast
+              detail.$: '$'
             End: true
 
   ApiLogs:
@@ -297,9 +356,11 @@ Outputs:
     Value: !GetAtt Hosting.AppId
   WorkflowArn:
     Value: !Ref RecoveryWorkflow
+  ApprovalFlowArn:
+    Value: !Ref RippleApprovalFlow
   NotificationsTopicArn:
     Value: !Ref Notifications
+  EventTable:
+    Value: !Ref RippleStateTable
   DocumentsBucket:
     Value: !Ref Documents
-  EventTable:
-    Value: !Ref EventStore
