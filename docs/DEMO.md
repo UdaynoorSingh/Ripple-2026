@@ -1,31 +1,38 @@
-# Winter Hacks demo guide
+# Ripple judge walkthrough
 
-Aim for 2 minutes 45 seconds. Rehearse with the local sample event first. For the submission, use an AWS deployment, a fresh organiser profile and made-up data. Check the [official Winter Hacks rules](https://www.wemakedevs.org/aws/winter/rules) before recording.
+**Target length · 2 minutes 40 seconds**
 
-| Time | Show | Suggested narration |
+A 5°C cold wave hits a wedding just before arrivals. The organiser must prioritise 23 guests, decide whether to move everyone inside and tell each affected person where to go.
+
+The [Winter Hacks judging criteria](https://www.wemakedevs.org/aws/winter) cover impact, AWS use, usability, execution and the recorded demo. Local AWS open-source tools count. The [submission rules](https://www.wemakedevs.org/aws/winter/rules) describe the repository, write-up, disclosure and video requirements.
+
+## Prepare a separate local event
+
+Use fictional data. In a **new PowerShell window** at the repository root, run the following commands. The unique database keeps rehearsals separate from the existing wedding.
+
+```powershell
+$env:RIPPLE_DB = Join-Path $env:TEMP ("ripple-demo-" + [guid]::NewGuid().ToString("N") + ".sqlite3")
+py run.py --port 3010
+```
+
+Open [the separate event](http://127.0.0.1:3010/). Use the freshly seeded event for the figures below. Keep the sample forecast in place. Use **Open guest pass** on the demo computer. A phone would need a deployment it can reach.
+
+## Record one complete decision
+
+| Time | Show | Explain |
 | --- | --- | --- |
-| 0:00–0:18 | Wedding overview | “We have 500 guests, three hours and a lawn threatened by heavy winter rain. Our backup hall seats only 350. What else breaks if we move everyone inside?” |
-| 0:18–0:37 | Select Seating in the graph, then open the report | “Each arrangement knows what depends on it. A venue change reaches guests, parking, catering and even the power supply.” |
-| 0:37–0:55 | Report heavy rainfall, inspect the impact | “Ripple follows these links and flags the conflicts. The team still sees the original plan while we work.” |
-| 0:55–1:17 | Compare plans and show the source label | “The planner works from options we can actually book. It compares time, cost, risk and the number of guests whose plans would change.” |
-| 1:17–1:38 | Open the indoor plan’s validation checks and the revised option | “A cheap move can still leave 150 people outside. This capacity check blocks approval. Ripple tests a revision with extra indoor space.” |
-| 1:38–2:00 | Approve an eligible option | “I can prioritise cost or comfort. Approval saves a new version and updates the affected teams’ assignments.” |
-| 2:00–2:20 | Open the scoped catering portal and accept. Show the updated response in the organiser view. | “The caterer returns to the same private link. They can accept, ask for help or report an issue that triggers another assessment.” |
-| 2:20–2:45 | Show the AWS deployment and actual execution evidence | “The API stores event revisions in DynamoDB. Step Functions invokes our planning and validation Lambda. Here are the AWS services that handled this change.” |
+| 0:00–0:20 | Overview and the winter outlook | Of 300 guests, 120 are seated outdoors. The estimate uses sample weather. The organiser needs to know who to move and how much it costs. |
+| 0:20–0:45 | Select **Cold wave 5°C** | Preview both strategies while version 1 remains unchanged. Minimum-Churn moves 23 people for ₹8,300. Zero-Cold-Risk moves 120 for ₹18,000. |
+| 0:45–1:05 | Select **Zero-Cold-Risk** | The extra ₹9,700 brings 97 more people inside. Show the seven checks, remaining reserve and bilingual draft for G001. The comfort score is a model estimate. |
+| 1:05–1:30 | Scroll to **Council activity** and show the runtime labels | AWS Strands SDK runs the risk tool, two solver calls and the communications tool locally. Python checks feasibility. The demo does not call Bedrock. |
+| 1:30–1:50 | **Use this report** → **Approve plan** → **Confirm approval** | The organiser commits version 2. Verify ₹1,02,000 remains. Local mode saves assignments without messaging anyone externally. |
+| 1:50–2:20 | **Guest Arrivals** → **G003** → **Open guest pass** | Show the actual indoor table and updated instructions. Tap **Need Assistance** before checking in. The organiser sees the request without counting a new arrival. |
+| 2:20–2:40 | Return to Overview, refresh if needed and select **View requests** | G003 opens directly. Resolve the request. End on the outcome. The organiser made one decision and the guest received a usable assignment. |
 
-Only attribute recommendations to Bedrock when the planner shows **Amazon Bedrock**. On AWS, prices and wording can vary within the available packages. A fallback to the local catalogue is labelled in the application. Use the DynamoDB item’s revision, a Lambda invocation or a CloudWatch metric from your own deployment as evidence. Allow for metric delays. Keep tokens, links, account identifiers and credentials out of the recording.
+For a second example outside the recording, try **caterer van stuck 40 min, 15 early guests** on a fresh sample. The parser counts 15 extra RSVPs. Read [the expected comparison](VERIFICATION.md) before presenting.
 
-## Draft submission write-up
+## Submission checks
 
-A venue change during a winter wedding creates work for many teams. At a 500-person celebration, moving guests to a 350-seat hall leaves a 150-seat shortfall before anyone has moved a table.
-
-Ripple represents the event as a graph. When an organiser reports a change, it finds dependent arrangements, compares recovery options and checks capacity, budget, timing, resources, vendor availability, accessibility and dependencies. Only a plan that passes every check can be approved. Vendors receive updated assignments through private links, and each response becomes part of the event history.
-
-The AWS deployment uses Amplify Hosting, Cognito, API Gateway and Lambda. Step Functions coordinates planning and validation. Amazon Bedrock can rank eligible venue packages, explain trade-offs and recommend a revision. DynamoDB stores event state, S3 holds event documents, and EventBridge schedules weather checks that can trigger SNS alerts.
-
-## Before submission
-
-- Verify student eligibility, registration, the build window and the deadline on the official event pages.
-- Include a public source repository with the project files, credits and licences. Exclude local data, secrets, access links and generated credentials.
-- Upload a public or unlisted YouTube demo **under three minutes** that shows actual AWS usage. Verify the link from a signed-out browser.
-- Adapt the write-up to your real deployment and results. Disclose assistance from OpenAI Codex for implementation, tests and documentation, and OpenAI image generation for the wedding banner. Add any other tools or third-party materials you use.
+- Follow the [official submission instructions](https://www.wemakedevs.org/aws/winter/rules). Keep the recorded video under three minutes, show where AWS fits, and check that the repository and video open without your login.
+- Include [AI tool disclosures](CREDITS.md) in the project write-up. Keep credentials, databases, personal information, private links and real QR codes out of the repository and video.
+- Only describe cloud services as live after checking them in your own [AWS deployment](AWS.md). Use the local runtime label and actual tool results for a local recording.

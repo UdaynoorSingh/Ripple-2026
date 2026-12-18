@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect } from 'react';
 import {
   Link2,
   ShieldCheck,
@@ -10,266 +10,14 @@ import {
   RefreshCw,
   Link2Off,
   UserPlus,
-  QrCode,
-  Flame,
-  Snowflake,
-  BusFront,
-  PlaneLanding,
-  Accessibility,
 } from 'lucide-react';
 import { Avatar, Brand, Badge, Modal } from './Shared';
 import { stamp, clock, prettyDate, api } from '../lib/api';
 import { isCloud } from '../lib/auth';
-import type { Actions, Portal, Stakeholder, ResponseStatus, State, GuestPass } from '../lib/types';
+import type { Actions, Portal, Stakeholder, ResponseStatus, State } from '../lib/types';
 import { Active } from './Overview';
 
-function QrBadge({ value }: { value: string }) {
-  // Deterministic 11x11 QR-like visual matrix seeded from payload characters.
-  const cells: boolean[] = [];
-  let hash = 2166136261;
-  for (let i = 0; i < value.length; i++) {
-    hash ^= value.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  for (let r = 0; r < 11; r++) {
-    for (let c = 0; c < 11; c++) {
-      const corner = (r < 3 && c < 3) || (r < 3 && c > 7) || (r > 7 && c < 3);
-      if (corner) {
-        const edge = r === 0 || c === 0 || r === 2 || c === 2 || r === 10 || c === 10 || r === 8 || c === 8;
-        cells.push(edge || (r === 1 && c === 1) || (r === 1 && c === 9) || (r === 9 && c === 1));
-      } else {
-        const bit = ((hash ^ (r * 31 + c * 17)) >>> ((r + c) % 16)) & 1;
-        cells.push(Boolean(bit));
-      }
-    }
-  }
-  return (
-    <svg width="88" height="88" viewBox="0 0 11 11" aria-label="Guest QR Code" className="rounded-lg border border-teal-200 bg-white p-1.5">
-      {cells.map((on, i) =>
-        on ? <rect key={i} x={i % 11} y={Math.floor(i / 11)} width="0.92" height="0.92" fill="#153a39" /> : null,
-      )}
-    </svg>
-  );
-}
-
-export function GuestPassCard({
-  guestId: initialGuestId = 'G001',
-  onUpdated,
-  versionKey = 1,
-}: {
-  guestId?: string;
-  onUpdated?: () => Promise<void> | void;
-  versionKey?: number;
-}) {
-  const [guestId, setGuestId] = useState(initialGuestId);
-  const [lookup, setLookup] = useState(initialGuestId);
-  const [pass, setPass] = useState<GuestPass | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [statusMsg, setStatusMsg] = useState('');
-  const [err, setErr] = useState('');
-
-  const loadPass = useCallback(async (id: string) => {
-    setErr('');
-    try {
-      const data = await api<GuestPass>('/pass/' + encodeURIComponent(id));
-      setPass(data);
-    } catch (e) {
-      setErr((e as Error).message);
-      setPass(null);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadPass(guestId);
-  }, [guestId, versionKey, loadPass]);
-
-  async function checkin(needsAssistance: boolean) {
-    if (!pass || busy) return;
-    setBusy(true);
-    setStatusMsg('');
-    try {
-      const next = await api<GuestPass>('/pass/' + encodeURIComponent(pass.guest_id) + '/checkin', {
-        checked_in: true,
-        needs_assistance: needsAssistance,
-        note: needsAssistance
-          ? 'Guest tapped Need Assistance on mobile pass'
-          : 'Guest tapped I have landed on mobile pass',
-      });
-      setPass(next);
-      setStatusMsg(
-        needsAssistance
-          ? 'Hospitality team & organiser alerted for wheelchair/arrival assistance!'
-          : 'Checked in! Organiser dashboard updated.',
-      );
-      if (onUpdated) await onUpdated();
-    } catch (e) {
-      setErr((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <div className="stack">
-      <div className="split">
-        <div className="winter-bar">
-          {[
-            ['G001', 'G001 · Dadi Maa (Wheelchair)'],
-            ['G002', 'G002 · R. Singhania (VIP)'],
-            ['G003', 'G003 · Dr. Meenakshi (Elderly)'],
-          ].map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              className={'trigger-btn'}
-              aria-pressed={guestId === id}
-              onClick={() => {
-                setLookup(id);
-                setGuestId(id);
-                setStatusMsg('');
-              }}
-            >
-              <QrCode />
-              {label}
-            </button>
-          ))}
-        </div>
-        <form
-          className="flex gap-2"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (lookup.trim()) {
-              setGuestId(lookup.trim().toUpperCase());
-              setStatusMsg('');
-            }
-          }}
-        >
-          <input
-            aria-label="Guest ID"
-            value={lookup}
-            onChange={(e) => setLookup(e.target.value)}
-            placeholder="e.g. G001 or VIP01"
-            style={{ width: 140 }}
-          />
-          <button className="btn compact" type="submit">
-            Load pass
-          </button>
-        </form>
-      </div>
-
-      {err && <p className="error">{err}</p>}
-
-      {pass && (
-        <div className="pass-shell">
-          <div className="pass-card stack-small">
-            <div className="split">
-              <div>
-                <span className="overline">Live Mobile QR Pass · v{pass.version}</span>
-                <h2 className="mt-1">{pass.name}</h2>
-                <p className="muted">
-                  {pass.guest_id} · {pass.family_group}
-                </p>
-              </div>
-              <QrBadge value={pass.qr_payload} />
-            </div>
-
-            <div className="flex flex-wrap gap-2">
-              <span
-                className={
-                  'warm-badge ' + (pass.zone_kind === 'INDOOR_HEATED' ? 'indoor' : 'outdoor')
-                }
-              >
-                {pass.zone_kind === 'INDOOR_HEATED' ? <Flame size={14} /> : <Snowflake size={14} />}
-                {pass.zone_kind === 'INDOOR_HEATED'
-                  ? `Indoor Heated (${pass.heaters} heaters)`
-                  : 'Outdoor Exposed'}
-              </span>
-              {pass.vip && <span className="badge resolved">VIP</span>}
-              {(pass.elderly || pass.wheelchair) && (
-                <span className="badge ok">
-                  <Accessibility size={13} />
-                  {pass.wheelchair ? 'Wheelchair · Near Exit' : 'Elderly Priority'}
-                </span>
-              )}
-              {pass.checked_in && <span className="badge ok">Landed / Checked In</span>}
-              {pass.needs_assistance && <span className="badge warning">Assistance Alert Active</span>}
-            </div>
-
-            {pass.alert_reason && (
-              <div className="warning-box">
-                <b>Latest Update:</b> {pass.alert_reason}
-              </div>
-            )}
-
-            <div className="metrics">
-              <div>
-                <span>Assigned Zone</span>
-                <b>{pass.zone_id}</b>
-              </div>
-              <div>
-                <span>Table</span>
-                <b>{pass.table_id}</b>
-              </div>
-              <div>
-                <span>Shuttle ({pass.shuttle_wave})</span>
-                <b>
-                  {pass.shuttle_time} IST
-                  {pass.fog_buffer_min > 0 ? ` (+${pass.fog_buffer_min}m fog)` : ''}
-                </b>
-              </div>
-              <div>
-                <span>Arrival Leg</span>
-                <b>{pass.arrival_leg}</b>
-              </div>
-            </div>
-
-            <div>
-              <span className="overline">Revised Ceremony Schedule</span>
-              <div className="row-list mt-2">
-                {pass.ceremony_schedule.slice(0, 5).map((item) => (
-                  <div key={item.id} style={{ padding: '8px 0' }}>
-                    <b className="grow">{item.title}</b>
-                    <span>{item.start_time} IST</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div className="flex gap-2 flex-wrap pt-2">
-              <button
-                type="button"
-                className="btn primary grow"
-                disabled={busy}
-                onClick={() => checkin(false)}
-              >
-                <PlaneLanding />
-                I’ve Landed
-              </button>
-              <button
-                type="button"
-                className="btn grow"
-                disabled={busy}
-                onClick={() => checkin(true)}
-              >
-                <HandHelping />
-                Need Assistance
-              </button>
-            </div>
-
-            {statusMsg && (
-              <p className="callout" role="status">
-                {statusMsg}
-              </p>
-            )}
-            <p className="muted" style={{ fontSize: 11 }}>
-              QR Payload: <code>{pass.qr_payload}</code>
-            </p>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
+import { GuestDirectory } from './GuestPass';
 
 function History({ history }: { history: Stakeholder['history'] }) {
   return (
@@ -294,9 +42,9 @@ function History({ history }: { history: Stakeholder['history'] }) {
   );
 }
 
-export function Stakeholders(actions: Actions) {
+export function Stakeholders(actions: Actions & { pass: boolean | string; onPassChange: (open: boolean) => void }) {
   const { state, run, reload, busy, setState } = actions;
-  const [tab, setTab] = useState<'team' | 'pass'>('team');
+  const tab = actions.pass ? 'pass' : 'team';
   const [adding, add] = useState(false);
   const [selected, pick] = useState('');
   const [links, setLinks] = useState<Record<string, string>>({});
@@ -326,23 +74,19 @@ export function Stakeholders(actions: Actions) {
       <Active {...actions} />
       <div className="split">
         <div className="tabs">
-          <button type="button" aria-pressed={tab === 'team'} onClick={() => setTab('team')}>
+          <button type="button" aria-pressed={tab === 'team'} onClick={() => actions.onPassChange(false)}>
             Event team
           </button>
-          <button type="button" aria-pressed={tab === 'pass'} onClick={() => setTab('pass')}>
+          <button type="button" aria-pressed={tab === 'pass'} onClick={() => { if (!actions.pass) actions.onPassChange(true); }}>
             Live Guest QR Pass
           </button>
         </div>
-        {tab === 'pass' && (
-          <a className="text-btn" href="/pass?guestId=G001" target="_blank" rel="noreferrer">
-            Open standalone mobile pass <ArrowUpRight />
-          </a>
-        )}
       </div>
 
       {tab === 'pass' ? (
         <section className="card section">
-          <GuestPassCard guestId="G001" onUpdated={reload} versionKey={state.version} />
+          <GuestDirectory state={state} reload={reload}
+            initialGuest={typeof actions.pass === 'string' ? actions.pass : undefined} />
         </section>
       ) : (
         <>

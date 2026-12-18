@@ -20,6 +20,7 @@ import time
 
 import boto3
 import networkx as nx
+import ml_risk
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -54,8 +55,24 @@ def _impact(event, disruption):
     kind = disruption["type"]
     amount = disruption.get("amount")
     roots = {"venue"}
+    incident = disruption.get("incident", {})
+    if "forecast_temperature" in disruption:
+        draft["temperature"] = disruption["forecast_temperature"]
 
-    if kind in ("fog_delay", "fog"):
+    if incident:
+        roots = set(incident["nodes"])
+        draft["guests"] += incident["guest_delta"]
+        if incident["temperature_c"] is not None:
+            draft["temperature"] = incident["temperature_c"]
+        if incident["budget_cut"]:
+            draft["budget"] = draft["budget"] * (100 - incident["budget_cut"]) // 100
+        if incident["vendor"] and incident["vendor"] not in draft["unavailable"]:
+            draft["unavailable"].append(incident["vendor"])
+        if (incident["timeline_node"] == "arrival" and kind == "delay" and not incident["arrival_leg"]
+                and not disruption.get("taskId")):
+            start = datetime.fromisoformat(f"{draft['date']}T{draft['time']}") + timedelta(minutes=amount)
+            draft.update(date=start.date().isoformat(), time=start.strftime("%H:%M"))
+    elif kind in ("fog_delay", "fog"):
         delay_min = amount if amount is not None else (115 if kind == "fog_delay" else 60)
         roots = {"transport"}
         draft["minutes"] = min(10_000, draft["minutes"] + 30)
@@ -313,6 +330,7 @@ def _missing_vendors(event, disruption):
     missing = set(event["unavailable"])
     if disruption["type"] == "vendor":
         missing.discard(disruption.get("nodeId") or "catering")
+    missing.discard(disruption.get("incident", {}).get("vendor"))
     return missing
 
 
@@ -328,10 +346,9 @@ def _solve_constraints(event, disruption, offer: Offer):
     before_zone_counts = Counter(g["zone_id"] for g in guests)
     before_positions = {g["id"]: (g["zone_id"], g["table_id"]) for g in guests}
     before_times = {t["id"]: t["start_time"] for t in timeline}
-    before_shuttles = {s["id"]: s["scheduled_time"] for s in shuttles}
 
     # Apply offer infrastructure adjustments to zones.
-    if offer.indoor_delta > 0 and zones:
+    if offer.indoor_delta > 0 and zones and not any(z["id"] == "Annex-C" for z in zones):
         zones.append({
             "id": "Annex-C",
             "name": "Heated Annex C",
@@ -354,14 +371,21 @@ def _solve_constraints(event, disruption, offer: Offer):
     zone_map = {z["id"]: z for z in zones}
 
     # If vip_surge or guests increased headcount beyond manifest length, materialize new VIP records.
-    needed_new = max(0, event["guests"] - len(guests))
-    new_guest_ids = []
+    # Do not materialise thousands of unseatable guests in a blocked plan.
+    free = max(0, sum(z["max_capacity"] for z in zones) - len(guests))
+    # A restore must verify the exact snapshot without inventing new seats.
+    restoring = disruption["type"] == "restore"
+    needed_new = 0 if restoring else max(0, min(event["guests"] - len(guests), free, 600))
     if needed_new > 0:
-        vip_wave_id = "Wave-6-VIP"
+        vip = disruption["type"] == "vip_surge" or disruption.get("incident", {}).get("vip", False)
+        prefix = "VIP" if vip else "RSVP"
+        offset = sum(g["id"].startswith(prefix) for g in guests)
+        vip_wave_id = f"Wave-{len(shuttles) + 1}-{prefix}"
+        leg = "VIP Charter / Palace Loop" if vip else "Extra guest shuttle"
         vans_needed = max(1, math.ceil(needed_new / SHUTTLE_SEAT_LIMIT))
         shuttles.append({
             "id": vip_wave_id,
-            "train_leg": "VIP Charter / Palace Loop",
+            "train_leg": leg,
             "scheduled_time": "17:10",
             "max_seats": SHUTTLE_SEAT_LIMIT,
             "vans": vans_needed,
@@ -369,23 +393,22 @@ def _solve_constraints(event, disruption, offer: Offer):
             "guest_ids": [],
         })
         for n in range(needed_new):
-            gid = f"VIP{n + 1:02d}"
-            new_guest_ids.append(gid)
+            gid = f"{prefix}{offset + n + 1:02d}"
             shuttles[-1]["guest_ids"].append(gid)
             guests.append({
                 "id": gid,
-                "name": f"VIP Guest {n + 1}",
-                "family_group": "VIP-Late-RSVP",
-                "elderly": n < 2,
-                "wheelchair": n == 0,
-                "vip": True,
+                "name": f"{prefix} Guest {offset + n + 1}",
+                "family_group": prefix,
+                "elderly": vip and n < 2,
+                "wheelchair": vip and n == 0,
+                "vip": vip,
                 "zone_id": "UNASSIGNED",
                 "table_id": "UNASSIGNED",
-                "arrival_leg": "VIP Charter / Palace Loop",
+                "arrival_leg": leg,
                 "shuttle_wave": vip_wave_id,
                 "checked_in": False,
                 "needs_assistance": False,
-                "alert_reason": "Late VIP RSVP assigned to heated seating & VIP shuttle",
+                "alert_reason": "New seat and shuttle assignment",
             })
 
     # Build rival lookup for exclude_pairs.
@@ -404,7 +427,7 @@ def _solve_constraints(event, disruption, offer: Offer):
         must_move = g["zone_id"] == "UNASSIGNED"
         if offer.move_all_indoor and z and z["kind"] != "INDOOR_HEATED":
             must_move = True
-        elif offer.move_vulnerable_indoor and (g.get("elderly") or g.get("wheelchair")) and z and z["kind"] != "INDOOR_HEATED":
+        elif (offer.move_vulnerable_indoor or temp < COLD_THRESHOLD_C) and (g.get("elderly") or g.get("wheelchair")) and z and z["kind"] != "INDOOR_HEATED":
             must_move = True
         elif offer.id == "courtyard_compact" and g["zone_id"] == "Lawn-B":
             must_move = True
@@ -412,7 +435,7 @@ def _solve_constraints(event, disruption, offer: Offer):
             must_move = True
         elif offer.id == "indoor_only_vip" and g["zone_id"] == "UNASSIGNED":
             must_move = True
-        if must_move:
+        if must_move and not restoring:
             to_move.append(g)
 
     # Track current occupancy of guests who are NOT moving.
@@ -439,6 +462,11 @@ def _solve_constraints(event, disruption, offer: Offer):
 
         if g.get("wheelchair"):
             candidates = [z for z in candidates if z.get("wheelchair_accessible", True)]
+        if g.get("wheelchair") or g.get("elderly"):
+            candidates.sort(key=lambda z: not any(
+                t.get("near_exit") and len(table_occupants[(z["id"], t["id"])]) < t["capacity"]
+                for t in z.get("tables", [])
+            ))
         return candidates
 
     # Prioritize wheelchair & elderly guests first so they get near-exit tables.
@@ -472,14 +500,17 @@ def _solve_constraints(event, disruption, offer: Offer):
 
     # Shuttle wave updates (12-seat limit + 20-min fog buffer).
     shuttle_updates = []
-    if kind in ("fog_delay", "fog") or offer.fog_delay_shift > 0:
-        shift_min = offer.fog_delay_shift or 60
+    incident = disruption.get("incident", {})
+    delayed_leg = incident.get("arrival_leg")
+    fog = kind in ("fog_delay", "fog")
+    if fog or (delayed_leg and incident.get("delay_minutes")):
+        shift_min = incident.get("delay_minutes") or offer.fog_delay_shift or 60
         for s in shuttles:
-            if "Shatabdi" in s["train_leg"] or kind == "fog":
+            if (s["train_leg"] == delayed_leg if delayed_leg else "Shatabdi" in s["train_leg"] or kind == "fog"):
                 before_t = s["scheduled_time"]
                 dt = _parse_hhmm(before_t) + timedelta(minutes=shift_min)
                 s["scheduled_time"] = _fmt_hhmm(dt)
-                s["fog_buffer_min"] = FOG_BUFFER_MIN
+                s["fog_buffer_min"] = FOG_BUFFER_MIN if fog else 0
                 s["vans"] = max(s["vans"], math.ceil(len(s["guest_ids"]) / SHUTTLE_SEAT_LIMIT))
                 shuttle_updates.append({
                     "id": s["id"],
@@ -494,8 +525,8 @@ def _solve_constraints(event, disruption, offer: Offer):
                 for gid in s["guest_ids"]:
                     for g in guests:
                         if g["id"] == gid:
-                            g["alert_reason"] = f"Shuttle {s['id']} shifted to {s['scheduled_time']} IST (+{FOG_BUFFER_MIN}m fog buffer)"
-    elif needed_new > 0 and shuttles:
+                            g["alert_reason"] = f"Shuttle {s['id']} shifted to {s['scheduled_time']} IST" + (" (+20m fog buffer)" if fog else "")
+    if needed_new > 0 and shuttles:
         s = shuttles[-1]
         shuttle_updates.append({
             "id": s["id"],
@@ -510,6 +541,7 @@ def _solve_constraints(event, disruption, offer: Offer):
 
     # Timeline DAG delay propagation.
     timeline_shifts = []
+    timeline_valid = True
     if timeline:
         t_map = {t["id"]: t for t in timeline}
         t_graph = nx.DiGraph()
@@ -520,37 +552,56 @@ def _solve_constraints(event, disruption, offer: Offer):
                     t_graph.add_edge(dep, t["id"])
 
         shift = 0
-        if kind in ("fog_delay", "fog"):
+        if incident:
+            shift = incident["delay_minutes"]
+        elif kind in ("fog_delay", "fog"):
             shift = 45 if offer.id == "express_convoy" else (0 if offer.id == "split_dinner" else 60)
         elif kind == "delay":
             shift = offer.fog_delay_shift or 60
 
-        if shift > 0 and nx.is_directed_acyclic_graph(t_graph):
+        timeline_valid = (nx.is_directed_acyclic_graph(t_graph)
+                          and all(dep in t_map for t in timeline for dep in t.get("depends_on", [])))
+        target = incident.get("timeline_node")
+        if shift > 0 and timeline_valid:
             end_times = {}
             for tid in nx.topological_sort(t_graph):
                 task = t_map[tid]
-                orig_start = _parse_hhmm(task["start_time"])
-                if not task.get("depends_on"):
-                    new_start = orig_start + timedelta(minutes=shift)
-                else:
-                    earliest_dep = max(end_times[dep] for dep in task["depends_on"] if dep in end_times)
-                    new_start = max(orig_start, earliest_dep)
+                day = task.get("day_offset", 0)
+                orig_start = _parse_hhmm(task["start_time"]) + timedelta(days=day)
+                direct = tid == target if target else not task.get("depends_on")
+                new_start = orig_start + timedelta(minutes=shift if direct else 0)
+                for dep in task.get("depends_on", []):
+                    new_start = max(new_start, end_times[dep])
                 end_times[tid] = new_start + timedelta(minutes=task["duration_min"])
                 after_str = _fmt_hhmm(new_start)
-                if after_str != before_times[tid]:
+                if new_start != orig_start:
                     task["start_time"] = after_str
+                    new_day = day + (new_start.date() - orig_start.date()).days
+                    if new_day:
+                        task["day_offset"] = new_day
                     task["status"] = "resolved"
                     delta_m = int((new_start - orig_start).total_seconds() // 60)
                     timeline_shifts.append({
                         "id": tid,
                         "title": task["title"],
-                        "before_time": before_times[tid],
-                        "after_time": after_str,
+                        "before_time": before_times[tid] + (f" +{day}d" if day else ""),
+                        "after_time": after_str + (f" +{new_day}d" if new_day else ""),
                         "shift_min": delta_m,
                     })
 
     # Independent Hard-Constraint Verifier.
     violations = []
+    if not timeline_valid:
+        violations.append("Timeline dependencies contain a cycle or missing task")
+    if len(guests) != event["guests"] or len({g["id"] for g in guests}) != len(guests):
+        violations.append("Seating capacity or manifest count does not match headcount")
+    known_tables = {(z["id"], table["id"]) for z in zones for table in z["tables"]}
+    if any((g["zone_id"], g["table_id"]) not in known_tables for g in guests):
+        violations.append("Guests must be seated at a known table")
+    for z in zones:
+        for table in z["tables"]:
+            if len(table_occupants[(z["id"], table["id"])]) > table["capacity"]:
+                violations.append(f"Table {table['id']} exceeds capacity")
     if unplaced:
         violations.append(f"{len(unplaced)} guest(s) could not be seated within capacity and constraint limits")
 
@@ -562,13 +613,12 @@ def _solve_constraints(event, disruption, offer: Offer):
         ]
         if exposed_vuln:
             violations.append(f"{len(exposed_vuln)} elderly/wheelchair guest(s) remain outside heated indoor zones below 8°C")
-        bad_wheelchair = [
-            g["id"] for g in guests
-            if g.get("wheelchair")
-            and not zone_map.get(g["zone_id"], {}).get("wheelchair_accessible", True)
-        ]
-        if bad_wheelchair:
-            violations.append(f"{len(bad_wheelchair)} wheelchair guest(s) assigned to non-accessible zone")
+    bad_wheelchair = [
+        g["id"] for g in guests
+        if g.get("wheelchair") and not zone_map.get(g["zone_id"], {}).get("wheelchair_accessible", True)
+    ]
+    if bad_wheelchair:
+        violations.append(f"{len(bad_wheelchair)} wheelchair guest(s) assigned to non-accessible zone")
 
     for z in zones:
         cnt = sum(1 for g in guests if g["zone_id"] == z["id"])
@@ -583,8 +633,16 @@ def _solve_constraints(event, disruption, offer: Offer):
     for s in shuttles:
         if s["max_seats"] > SHUTTLE_SEAT_LIMIT or len(s["guest_ids"]) > s["vans"] * s["max_seats"]:
             violations.append(f"Shuttle {s['id']} exceeds 12-seat vehicle limit")
-        if kind in ("fog_delay", "fog") and "Shatabdi" in s["train_leg"] and s["fog_buffer_min"] < FOG_BUFFER_MIN:
+        if fog and (s["train_leg"] == delayed_leg if delayed_leg else "Shatabdi" in s["train_leg"]) and s["fog_buffer_min"] < FOG_BUFFER_MIN:
             violations.append(f"Shuttle {s['id']} lacks 20-min fog buffer")
+
+    total_heaters = sum(z.get("heaters", 0) for z in zones)
+    heater_kw = total_heaters * 2
+    base_kw = event.get("power_kw", 60)
+    gen_bonus = 30 if ("Generator" in offer.equipment and "Generator" in event.get("resources", []) and "Generator" not in event.get("requiredResources", [])) else 0
+    available_kw = base_kw + gen_bonus
+    if zones and heater_kw > available_kw:
+        violations.append(f"Heater power load ({heater_kw} kW) exceeds available supply ({available_kw} kW)")
 
     # Compute structured Before vs. After diffs.
     guests_moved = []
@@ -602,7 +660,7 @@ def _solve_constraints(event, disruption, offer: Offer):
                 "from_table": "—",
                 "to_zone": g["zone_id"],
                 "to_table": g["table_id"],
-                "reason": "VIP surge placement",
+                "reason": "New RSVP placement",
             })
         elif prev != curr:
             guests_moved.append({
@@ -651,6 +709,8 @@ def _solve_constraints(event, disruption, offer: Offer):
             "timeline_shifts": timeline_shifts,
             "shuttle_updates": shuttle_updates,
             "exclude_pairs_verified": len(exclude_pairs),
+            "heater_kw": heater_kw,
+            "available_kw": available_kw,
             "elderly_wheelchair_indoor": sum(
                 1 for g in guests
                 if (g.get("elderly") or g.get("wheelchair"))
@@ -678,6 +738,7 @@ def _checks(event, disruption, offer, solved=None):
         dependencies.append("Break the circular arrangement dependency")
 
     violations = solved["violations"] if solved else []
+    dependencies.extend(v for v in violations if "timeline" in v.lower() or "heater power" in v.lower())
     cap_ok = event["guests"] <= offer.capacity and not any("capacity" in v.lower() or "seated" in v.lower() for v in violations)
     access_ok = bool(event["accessible"]) and not any("wheelchair" in v.lower() or "elderly" in v.lower() or "8°c" in v.lower() for v in violations)
     dep_ok = (not dependencies) and not any("rival" in v.lower() or "shuttle" in v.lower() or "fog buffer" in v.lower() for v in violations)
@@ -685,6 +746,8 @@ def _checks(event, disruption, offer, solved=None):
     cap_detail = f"{event['guests']:,} guests for {offer.capacity:,} seats"
     if not cap_ok and offer.capacity < event["guests"]:
         cap_detail += f" (short by {event['guests'] - offer.capacity:,})"
+    elif not cap_ok:
+        cap_detail = next((v for v in violations if "capacity" in v.lower() or "seated" in v.lower()), cap_detail)
 
     access_detail = "Step-free route & elderly/wheelchair indoor heating verified" if access_ok else (
         next((v for v in violations if "wheelchair" in v.lower() or "elderly" in v.lower()), "Confirm a step-free route")
@@ -722,6 +785,23 @@ def _changes(event, disruption, affected, offer, solved=None):
     shuttles = diffs.get("shuttle_updates", [])
     shifts = diffs.get("timeline_shifts", [])
 
+    if offer.id in VARIANTS:
+        changes = {
+            "seating": f"Assign {moved} new seats and keep {diffs['unchanged_guests']} seats unchanged.",
+            "venue": f"Check heated seating for {guests} guests" + (" and open Annex-C." if offer.indoor_delta else "."),
+            "catering": f"Prepare {guests} plates. Confirm service with the kitchen.",
+            "transport": "Confirm 12-seat vans and pickup times " + ", ".join(
+                f"{s['id']} at {s['after_time']}" for s in shuttles),
+            "access": "Check accessible routes to reassigned tables.",
+            "guests": "Confirm updated guest passes and table assignments.",
+        }
+        for shift in shifts:
+            node = next(t["node_id"] for t in event["timeline_tasks"] if t["id"] == shift["id"])
+            changes[node] = (changes.get(node, "") + f" {shift['title']} at {shift['after_time']} IST.").strip()
+        if "Backup crew" in offer.equipment:
+            vendor = disruption.get("incident", {}).get("vendor") or disruption.get("nodeId") or "catering"
+            changes[vendor] = "Activate backup staff. " + changes.get(vendor, "")
+        return {key: (changes.get(key) or offer.action)[:500] for key in affected}
     if offer.location:
         location = offer.location
         actions = {
@@ -830,8 +910,104 @@ def _repairs(event, offers, conflicts):
     return candidates
 
 
-def _plan(event, disruption, affected, offer, summary=None):
+VARIANTS = {"min_churn": "Minimum-Churn", "zero_cold_risk": "Zero-Cold-Risk"}
+
+
+def _variant_offer(event, disruption, variant):
+    """Price the interventions required by this policy and incident."""
+    kind = disruption["type"]
+    parsed = disruption.get("incident", {})
+    kinds = set(parsed.get("types", [kind]))
+    heated = {z["id"] for z in event["zones"] if z["kind"] == "INDOOR_HEATED"}
+    all_inside = variant == "zero_cold_risk" or "rain" in kinds
+    cold = event["temperature"] < COLD_THRESHOLD_C or "cold_wave" in kinds
+    outdoors = [g for g in event["guests_manifest"] if g["zone_id"] not in heated]
+    move = sum(all_inside or (cold and (g["wheelchair"] or g["elderly"])) for g in outdoors)
+    additional = max(0, event["guests"] - len(event["guests_manifest"]))
+    need = event["guests"] if all_inside else len(event["guests_manifest"]) - len(outdoors) + move
+    annex = 60 if ("Annex-C" not in heated and (
+        need > event["indoorCapacity"] or event["guests"] > event["capacity"]
+    )) else 0
+    cost, minutes, equipment, actions = 0, 0, set(), []
+    if move:
+        cost += 6000 + 100 * move
+        minutes += 15 + math.ceil(move / 4)
+        actions.append(f"Move {move} outdoor guests into heated seating")
+    if annex:
+        cost += 32000
+        minutes += 55
+        equipment.update(["Annex", "Extra seating"])
+        actions.append("Open the 60-seat heated Annex-C")
+    if additional:
+        cost += 150 * additional + 1200 * math.ceil(additional / 12)
+        minutes += 20
+        equipment.add("Shuttles")
+        actions.append(f"Add {additional} seats, meals and shuttle places")
+    if "vendor" in kinds:
+        cost += 9500
+        minutes += 35
+        equipment.add("Backup crew")
+        actions.append(f"Assign backup staff to {parsed.get('vendor') or disruption.get('nodeId') or 'catering'}")
+    shift = parsed.get("delay_minutes", 0)
+    if kinds & {"fog_delay", "fog"}:
+        shift = shift or disruption.get("amount") or (115 if kind == "fog_delay" else 60)
+        cost += 14500
+        minutes += 35
+        equipment.add("Shuttles")
+        actions.append(f"Reschedule pickups by {shift} min with a 20 min fog buffer")
+    elif "delay" in kinds:
+        shift = shift or disruption.get("amount") or 120
+        cost += 75 * shift
+        minutes += 15
+        actions.append(f"Delay {parsed.get('timeline_node') or 'arrival'} by {shift} min and update dependent cues")
+    if "budget" in kinds:
+        actions.append("Freeze optional purchases under the revised reserve")
+    if "custom" in kinds:
+        actions.append("Coordinate a manual handover for the affected team")
+        cost += 2000
+        minutes += 20
+    cap = min(100_000, (event["indoorCapacity"] if all_inside else event["capacity"]) + annex)
+    return Offer(variant, VARIANTS[variant], ". ".join(actions or ["Keep existing seats and timing"]) + ".",
+                 cost, minutes, move + additional, "Low" if all_inside else "Medium",
+                 cap, tuple(sorted(equipment)), indoor_delta=annex, move_all_indoor=all_inside,
+                 move_vulnerable_indoor=cold, fog_delay_shift=shift)
+
+
+def _variant_affected(event, affected, solved):
+    nodes = set(affected)
+    diffs = solved["diffs"]
+    if diffs["guests_moved_count"]:
+        nodes.update(["seating", "guests", "access", "venue"])
+    if diffs["shuttle_updates"]:
+        nodes.update(["transport", "directions"])
+    changed_tasks = {s["id"] for s in diffs["timeline_shifts"]}
+    nodes.update(t["node_id"] for t in solved["timeline_tasks"] if t["id"] in changed_tasks)
+    return [n["id"] for n in event["nodes"] if n["id"] in nodes]
+
+
+def solve_variant(analysis, variant, temperature):
+    event, disruption = analysis["event"], analysis["disruption"]
+    offer = _variant_offer(event, disruption, variant)
     solved = _solve_constraints(event, disruption, offer)
+    affected = _variant_affected(event, analysis["affected"], solved)
+    plan = _plan(event, disruption, affected, offer, solved=solved)
+    diffs = solved["diffs"]
+    diffs["new_guests"] = max(0, len(solved["guests_manifest"]) - len(event["guests_manifest"]))
+    diffs["outdoor_after"] = sum(z["after"] for z in diffs["zone_counts"].values()
+                                 if z["kind"] == "OUTDOOR_EXPOSED")
+    plan.update(plan_variant=variant, moved_guests=diffs["guests_moved_count"],
+                unchanged_guests=diffs["unchanged_guests"], cost_impact=offer.cost,
+                comfort_score=ml_risk.comfort(solved, temperature),
+                delay_minutes=max((s["shift_min"] for s in diffs["timeline_shifts"]), default=0))
+    plan["violations"] = list(solved["violations"]) + [
+        c["detail"] for c in plan["checks"] if not c["passed"] and c["detail"] not in solved["violations"]
+    ]
+    return plan, solved
+
+
+def _plan(event, disruption, affected, offer, summary=None, solved=None):
+    if solved is None:
+        solved = _solve_constraints(event, disruption, offer)
     checks = _checks(event, disruption, offer, solved)
     eligible = all(c["passed"] for c in checks) and not solved["violations"]
     return {
@@ -925,7 +1101,7 @@ def _draft(event, disruption, use_bedrock=None):
     mode = os.getenv("APP_MODE") or os.getenv("RIPPLE_MODE")
     use_bedrock = (mode == "aws") if use_bedrock is None else use_bedrock
     proposals = {}
-    if use_bedrock and os.getenv("RIPPLE_BEDROCK_MODEL"):
+    if not disruption.get("incident") and use_bedrock and os.getenv("RIPPLE_BEDROCK_MODEL"):
         proposals = _safe_propose(draft, disruption, _offers(draft, disruption))
     return {
         "event": draft,
@@ -942,6 +1118,11 @@ def _failed(plans):
 
 
 def _validate(event, disruption, affected, proposals, requested):
+    if disruption.get("incident"):
+        # Compound reports are handled by the two policy solves. The legacy
+        # catalogue handles a single disruption and would omit other changes.
+        return {"event": event, "disruption": disruption, "affected": affected,
+                "plans": [], "source": "local", "execution_ms": 0}
     offers = _offers(event, disruption)
     if proposals:
         packages = _packages(offers)
@@ -998,23 +1179,48 @@ def handler(event, context):
     raise ValueError("Unknown workflow task.")
 
 
+def _copy_attendance(current, target):
+    """Keep arrival and help information separate from versioned assignments."""
+    live = {g["id"]: g for g in current.get("guests_manifest", [])}
+    for row in target.get("guests_manifest", []):
+        guest = live.get(row["id"])
+        if guest is None:
+            continue
+        for field in ("checked_in", "needs_assistance", "checkin_note"):
+            if field in guest:
+                row[field] = guest[field]
+            else:
+                row.pop(field, None)
+
+
 def apply_plan(event, analysis, plan):
     """Recheck deterministic constraints & commit guest/zone/shuttle/timeline updates."""
     disruption = analysis["disruption"]
     draft, affected = _impact(event, disruption)
-    if draft != analysis["event"] or affected != analysis["affected"]:
+    # A check-in should not invalidate an otherwise identical seating plan.
+    # Use the latest attendance on commit, while rechecking all planning inputs.
+    expected = deepcopy(analysis["event"])
+    if expected != draft:
+        _copy_attendance(draft, expected)
+    if draft != expected or affected != analysis["affected"]:
         raise ValueError("The event has changed. Run the analysis again.")
     if plan["id"] not in {p["id"] for p in analysis["plans"]}:
         raise ValueError("Unknown plan.")
-    packages = _packages(_offers(draft, disruption))
-    offers = [packages[p["id"]] for p in analysis["plans"]
-              if not p.get("revisionOf") and p["id"] in packages]
-    originals = [_plan(draft, disruption, affected, o) for o in offers]
-    options = offers + _repairs(draft, offers, _failed(originals))
-    offer = next((o for o in options if o.id == plan["id"]), None)
+    variant = plan["id"] in VARIANTS
+    if variant:
+        offer = _variant_offer(draft, disruption, plan["id"])
+    else:
+        packages = _packages(_offers(draft, disruption))
+        offers = [packages[p["id"]] for p in analysis["plans"]
+                  if not p.get("revisionOf") and p["id"] in packages]
+        originals = [_plan(draft, disruption, affected, o) for o in offers]
+        options = offers + _repairs(draft, offers, _failed(originals))
+        offer = next((o for o in options if o.id == plan["id"]), None)
     if not offer:
         raise ValueError("Unknown plan.")
     solved = _solve_constraints(draft, disruption, offer)
+    if variant:
+        affected = _variant_affected(draft, affected, solved)
     trusted_checks = _checks(draft, disruption, offer, solved)
     trusted_eligible = all(c["passed"] for c in trusted_checks) and not solved["violations"]
     if (not trusted_eligible
@@ -1024,11 +1230,14 @@ def apply_plan(event, analysis, plan):
         raise ValueError("The plan no longer passes validation.")
 
     draft["budget"] -= offer.cost
-    draft["capacity"] = offer.capacity
+    # Policy limits apply to this seating plan, not future physical capacity.
+    draft["capacity"] = draft["capacity"] + offer.indoor_delta if variant else offer.capacity
     if offer.indoor_delta:
         draft["indoorCapacity"] = draft.get("indoorCapacity", 300) + offer.indoor_delta
     if offer.add_heated_marquee:
         draft["indoorCapacity"] = min(draft["capacity"], draft.get("indoorCapacity", 300) + 100)
+    if "Generator" in offer.equipment and "Generator" in draft.get("resources", []) and "Generator" not in draft.get("requiredResources", []):
+        draft["power_kw"] = draft.get("power_kw", 60) + 30
     draft["requiredResources"] = sorted(_resources(draft, offer))
     draft["unavailable"] = sorted(_missing_vendors(draft, disruption))
     draft["zones"] = solved["zones"]
@@ -1048,6 +1257,8 @@ def apply_plan(event, analysis, plan):
 def restore_event(current, old):
     """Reinstate a snapshot, keeping current physical constraints and commitments."""
     result = deepcopy(old)
+    _copy_attendance(current, result)
+    result["temperature"] = current.get("temperature", result.get("temperature", 14))
     for key in ("resources", "unavailable", "accessible", "minutes", "budget"):
         result[key] = deepcopy(current[key])
     return result
@@ -1055,6 +1266,14 @@ def restore_event(current, old):
 
 def validate_restore(current, old):
     event = restore_event(current, old)
-    event["guests"] = max(old["guests"], current["guests"])
     revert = Offer("restore", "Restore", "", 0, 0, 0, "Low", event["capacity"])
-    return _checks(event, {"type": "restore"}, revert)
+    disruption = {"type": "restore"}
+    solved = _solve_constraints(event, disruption, revert)
+    restored_ids = {g["id"] for g in event.get("guests_manifest", [])}
+    missing = sum(1 for g in current.get("guests_manifest", [])
+                  if g["id"] not in restored_ids and (g.get("checked_in") or g.get("needs_assistance")))
+    if missing:
+        solved["violations"].append(
+            f"{missing} guests with check-ins or open assistance requests would not be seated in this version")
+    event["guests"] = max(old["guests"], current["guests"])
+    return _checks(event, disruption, revert, solved)

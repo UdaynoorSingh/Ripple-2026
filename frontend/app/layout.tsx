@@ -3,6 +3,9 @@ import '@fontsource-variable/dm-sans';
 import '@fontsource-variable/newsreader';
 import '@xyflow/react/dist/style.css';
 import './globals.css';
+import './council.css';
+import './workspace.css';
+import './schedule.css';
 
 export const metadata: Metadata = {
   title: 'Ripple · Event workspace',

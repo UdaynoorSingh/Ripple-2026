@@ -11,7 +11,8 @@ import {
   type Edge,
   type FitViewOptions,
 } from '@xyflow/react';
-import { ArrowUpRight, Plus, Minus, Scan, Info, Network, Rows3, PencilLine, Zap } from 'lucide-react';
+import { ArrowUpRight, Plus, Minus, Scan, Info, Network, Rows3, PencilLine, Zap, Route, ArrowRight, ArrowLeft } from 'lucide-react';
+import { traceImpact } from '../lib/operations';
 import { Tile, Badge, Modal } from './Shared';
 import { labels } from '../lib/api';
 import type { Arrangement, EventPlan } from '../lib/types';
@@ -48,12 +49,12 @@ const compactLayout: Record<string, [number, number]> = {
 };
 const fit: FitViewOptions = { padding: 0.095, maxZoom: 1.18, minZoom: 0.22 };
 const statusColors = { ok: '#9ebbb7', critical: '#dc6a63', warning: '#dda44a', resolved: '#159566' };
-type MapNode = Node<{ arr: Arrangement }, 'arrangement'>;
+type MapNode = Node<{ arr: Arrangement; highlight: string }, 'arrangement'>;
 
-function Item({ data: { arr } }: NodeProps<MapNode>) {
+function Item({ data: { arr, highlight } }: NodeProps<MapNode>) {
   return (
     <div
-      className={'map-chip ' + arr.status + (arr.id === 'venue' ? ' root-node' : '')}
+      className={'map-chip ' + arr.status + (arr.id === 'venue' ? ' root-node' : '') + highlight}
       title={arr.label + ' · ' + labels[arr.status]}
     >
       {[Position.Top, Position.Bottom, Position.Left, Position.Right].map((pos) => (
@@ -76,7 +77,7 @@ function direction(from: number[], to: number[]) {
   return dy > 0 ? ['bottom', 'top'] : ['top', 'bottom'];
 }
 
-function MapCanvas({ event, choose }: { event: EventPlan; choose: (a: Arrangement) => void }) {
+function MapCanvas({ event, choose, path }: { event: EventPlan; choose: (a: Arrangement) => void; path: string[] }) {
   const box = useRef<HTMLDivElement>(null);
   const flow = useReactFlow();
   const [compact, setCompact] = useState(false);
@@ -92,17 +93,21 @@ function MapCanvas({ event, choose }: { event: EventPlan; choose: (a: Arrangemen
       }
     const nodes: MapNode[] = event.nodes.map((arr) => {
       const [x, y] = positions[arr.id];
+      const highlight = !path.length ? '' : path.includes(arr.id) ? ' on-path' : ' off-path';
       return {
         id: arr.id,
         type: 'arrangement',
         position: { x, y },
-        data: { arr },
+        data: { arr, highlight },
         ariaLabel: arr.label + ', ' + labels[arr.status],
       };
     });
     const edges: Edge[] = event.edges.map(([source, target], i) => {
       const [a, b] = direction(positions[source], positions[target]);
       const status = event.nodes.find((n) => n.id === target)!.status;
+      const from = path.indexOf(source);
+      const to = path.indexOf(target);
+      const traced = from >= 0 && to >= 0 && Math.abs(from - to) === 1;
       return {
         source,
         target,
@@ -110,12 +115,13 @@ function MapCanvas({ event, choose }: { event: EventPlan; choose: (a: Arrangemen
         sourceHandle: 'out' + a,
         targetHandle: 'in' + b,
         type: 'default',
-        animated: status === 'critical' || status === 'warning',
-        style: { stroke: statusColors[status], strokeWidth: 1.8 },
+        animated: path.length ? false : status === 'critical' || status === 'warning',
+        style: { stroke: traced ? '#06796d' : statusColors[status], strokeWidth: traced ? 3.6 : 1.8,
+          opacity: !path.length || traced ? 1 : 0.26 },
       };
     });
     return { nodes, edges };
-  }, [event, compact]);
+  }, [event, compact, path]);
   useEffect(() => {
     const observer = new ResizeObserver(([entry]) => {
       setCompact(entry.contentRect.width < 575);
@@ -183,6 +189,24 @@ export default function Graph({ event, expand, edit, report }: GraphProps) {
   const [chosen, choose] = useState<Arrangement | null>(null);
   const [list, setList] = useState(false);
   const [help, showHelp] = useState(false);
+  const [tracing, setTracing] = useState(false);
+  const [start, setStart] = useState('');
+  const [end, setEnd] = useState('');
+  const [reverse, setReverse] = useState(false);
+  const nodes = useMemo(() => new Map(event.nodes.map(n => [n.id, n])), [event.nodes]);
+  const origin = nodes.has(start) ? start : event.nodes.find(n => n.status === 'critical')?.id || 'venue';
+  const search = useMemo(() => traceImpact(event, origin, reverse), [event, origin, reverse]);
+  const destination = search.distance.has(end) && end !== origin ? end : search.visited.at(-1);
+  const path = useMemo(() => tracing ? search.pathTo(destination || origin) : [],
+    [tracing, search, destination, origin]);
+  const Arrow = reverse ? ArrowLeft : ArrowRight;
+  const trace = (id: string) => {
+    setStart(id);
+    setEnd('');
+    setReverse(!event.edges.some(([from]) => from === id) && event.edges.some(([, to]) => to === id));
+    setTracing(true);
+    choose(null);
+  };
   const neighbours = (id: string, down: boolean) =>
     event.edges
       .filter((pair) => pair[down ? 0 : 1] === id)
@@ -196,7 +220,11 @@ export default function Graph({ event, expand, edit, report }: GraphProps) {
             <Info size={15} />
           </button>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="graph-actions">
+          {!expand && <button className="btn compact trace-toggle" aria-pressed={tracing}
+            onClick={() => tracing ? setTracing(false) : trace(origin)}>
+            <Route />{tracing ? 'Clear trace' : 'Trace impact'}
+          </button>}
           {expand ? (
             <button className="text-btn" onClick={expand}>
               View full graph <ArrowUpRight />
@@ -209,10 +237,38 @@ export default function Graph({ event, expand, edit, report }: GraphProps) {
           )}
         </div>
       </div>
+      {tracing && <div className="trace-panel">
+        <div className="trace-controls">
+          <label>Start at
+            <select value={origin} onChange={e => { setStart(e.target.value); setEnd(''); }}>
+              {event.nodes.map(n => <option key={n.id} value={n.id}>{n.label}</option>)}
+            </select>
+          </label>
+          <div className="tabs" role="group" aria-label="Trace direction">
+            <button aria-pressed={!reverse} onClick={() => { setReverse(false); setEnd(''); }}>Affects</button>
+            <button aria-pressed={reverse} onClick={() => { setReverse(true); setEnd(''); }}>Depends on</button>
+          </div>
+          <label>Trace to
+            <select value={destination || ''} onChange={e => setEnd(e.target.value)} disabled={!destination}>
+              {!destination && <option value="">No linked arrangements</option>}
+              {search.visited.map(id => <option key={id} value={id}>{nodes.get(id)!.label} · {search.distance.get(id)} {search.distance.get(id) === 1 ? 'step' : 'steps'}</option>)}
+            </select>
+          </label>
+        </div>
+        <div className="trace-result" aria-live="polite">
+          {destination ? <>
+            <div className="trace-chain">
+              {path.map((id, i) => <span key={id}>{i > 0 && <Arrow size={15} />}
+                <button onClick={() => choose(nodes.get(id)!)}>{nodes.get(id)!.label}</button></span>)}
+            </div>
+            <p>Shortest path · {path.length - 1} {path.length === 2 ? 'step' : 'steps'} · {search.visited.length} {reverse ? 'upstream' : 'downstream'} in total</p>
+          </> : <p>No {reverse ? 'upstream' : 'downstream'} arrangements. Try the other direction or a different starting point.</p>}
+        </div>
+      </div>}
       {list ? (
         <div className="row-list">
           {event.nodes.map((n) => (
-            <button key={n.id} onClick={() => choose(n)}>
+            <button key={n.id} className={path.includes(n.id) ? 'traced-item' : ''} onClick={() => choose(n)}>
               <Tile id={n.id} />
               <div className="grow">
                 <b>{n.label}</b>
@@ -224,7 +280,7 @@ export default function Graph({ event, expand, edit, report }: GraphProps) {
         </div>
       ) : (
         <ReactFlowProvider>
-          <MapCanvas event={event} choose={choose} />
+          <MapCanvas event={event} choose={choose} path={path} />
         </ReactFlowProvider>
       )}
       <div className="legend">
@@ -258,6 +314,9 @@ export default function Graph({ event, expand, edit, report }: GraphProps) {
             </div>
           ))}
           <div className="actions">
+            {!expand && <button className="btn" onClick={() => trace(chosen.id)}>
+              <Route />Trace from here
+            </button>}
             {edit && (
               <button className="btn" onClick={edit}>
                 <PencilLine />
@@ -289,6 +348,8 @@ export default function Graph({ event, expand, edit, report }: GraphProps) {
             Choose an arrangement to see its dependencies. Drag the canvas to pan or use the zoom
             controls. The full graph includes a list view.
           </p>
+          <p>Use Trace impact on the full graph to follow the shortest chain of links in either direction.
+            Breadth-first search uses a queue and counts each reachable arrangement once, even if several paths lead to it.</p>
           <p className="callout">
             Try simulating heavy rain to see which arrangements need attention before committing changes.
           </p>

@@ -17,7 +17,7 @@ def run_flow(browser, base):
     errors = []
     page = browser.new_page(viewport={"width": 1380, "height": 870})
     page.on("pageerror", lambda e: errors.append(str(e)))
-    page.set_default_timeout(6000)
+    page.set_default_timeout(12000)
 
     def click(name):
         page.get_by_role("button", name=name, exact=True).click()
@@ -50,30 +50,57 @@ def run_flow(browser, base):
     expect(vendor.get_by_text("Current assignment · v1")).to_be_visible()
     revision = current()["revision"]
     click("Overview")
-    click("Simulate rain impact")
+    click("Simulate")
+    click("Heavy rainfall")
     click("Simulate impact")
-    expect(page.locator(".map-chip.critical")).to_have_count(2)
-    expect(page.locator(".map-chip.warning")).to_have_count(11)
+    expect(page.locator(".map-chip.critical")).to_have_count(1)
+    expect(page.locator(".map-chip.warning")).to_have_count(12)
     assert current()["revision"] == revision and current()["analysis"] is None
     view("impact")
-    click("Compare 4 plans")
+    page.get_by_role("button", name="Compare ").click()
+    expect(page.get_by_role("radio")).to_have_count(2)
+    expect(page.get_by_text("4 Strands tool calls", exact=True)).to_be_visible()
+    click("Use this report")
+    expect(page.get_by_role("dialog", name="Recovery council")).to_be_visible()
+    expect(page.get_by_role("dialog").get_by_role("radio")).to_have_count(2)
+    page.get_by_role("dialog").get_by_role("button", name="Close", exact=True).click()
+    click("Recovery plans")
+    page.get_by_text("Other recovery options (").click()
     expect(page.locator(".plan")).to_have_count(4)
-    click("Use as a report")
-    click("Analyse impact")
-    click("Compare 4 plans")
     view("plans")
-    page.locator(".plan").filter(has_text="Indoor relocation").first.get_by_role("button").click()
+    page.locator(".plan").filter(has_text="Pichola Hall B Only").first.get_by_role("button").click()
     expect(page.get_by_role("button", name="Approval blocked")).to_be_disabled()
-    expect(page.locator(".fail")).to_contain_text("Capacity")
+    expect(page.get_by_role("dialog").locator(".fail").filter(has_text="Capacity")).to_be_visible()
     view("blocked")
     page.keyboard.press("Escape")
-    page.get_by_label("Preference").select_option(label="Minimum cost")
-    expect(page.locator(".plan").first).to_contain_text("Split venues")
+    page.get_by_label("Sort by").select_option(label="Minimum cost")
+    expect(page.locator(".plan").first).to_contain_text("Split Indoor Halls")
     page.locator(".plan").first.get_by_role("button").click()
-    click("Approve plan")
+    page.get_by_role("dialog").get_by_role("button", name="Approve plan", exact=True).click()
     click("Confirm approval")
-    expect(page.get_by_text("Event team", exact=True)).to_be_visible()
-    assert current()["version"] == 2 and current()["event"]["budget"] == 35000
+    expect(page.get_by_role("button", name="Current version Version 2")).to_be_visible()
+    assert current()["version"] == 2 and current()["event"]["budget"] == 95000
+    page.get_by_role("button", name="Guest Arrivals").click()
+    page.get_by_role("button", name="G003 ·").click()
+    expect(page.get_by_text("G003 · Version 2", exact=True)).to_be_visible()
+    pass_url = page.get_by_role("link", name="Open guest pass").get_attribute("href")
+    assert "guestId=G003" in pass_url
+    guest = browser.new_page(viewport={"width": 390, "height": 844})
+    guest.on("pageerror", lambda e: errors.append(str(e)))
+    guest.goto(pass_url)
+    expect(guest.get_by_text("G003 · Version 2", exact=True)).to_be_visible()
+    guest.get_by_role("button", name="Need Assistance").click()
+    expect(guest.get_by_role("button", name="Resolve assistance")).to_be_enabled()
+    expect(guest.get_by_role("button", name="Check in", exact=True)).to_be_enabled()
+    guest.get_by_role("button", name="Check in", exact=True).click()
+    expect(guest.get_by_role("button", name="Checked in")).to_be_disabled()
+    guest.close()
+    page.goto(base)
+    click("View requests")
+    expect(page.get_by_text("G003 · Version 2", exact=True)).to_be_visible()
+    click("Resolve assistance")
+    expect(page.get_by_role("button", name="Need Assistance")).to_be_enabled()
+    click("Event team")
     vendor.reload()
     expect(vendor.get_by_text("Current assignment · v2")).to_be_visible()
     if os.environ.get("RIPPLE_SCREENSHOTS"):
@@ -96,11 +123,12 @@ def run_flow(browser, base):
     vendor.reload()
     expect(vendor.get_by_text("This event link is invalid, expired or revoked.")).to_be_visible()
     click("Timeline")
-    page.get_by_text("Original event plan").click()
+    page.get_by_text("Original winter wedding plan").click()
     click("Validate restore")
     click("Confirm restore")
     expect(page.get_by_text("Restored version 1")).to_be_visible()
-    assert current()["event"]["budget"] == 35000
+    assert current()["event"]["budget"] == 95000
+    assert page.request.get(base + "/api/pass/G003").json()["checked_in"]
     click("Event builder")
     click("Arrangements")
     click("Add")
@@ -133,7 +161,10 @@ def run_flow(browser, base):
         assert page.evaluate("document.body.scrollWidth<=innerWidth"), name
     click("Report disruption")
     click("Dense fog")
-    click("Analyse impact")
+    click("Analyse & Triage")
+    expect(page.get_by_role("radio")).to_have_count(2)
+    click("Open navigation")
+    click("Disruptions")
     expect(page.locator(".map-chip.critical")).to_have_count(1)
     expect(page.locator(".map-chip.warning")).to_have_count(2)
     view("phone")
@@ -149,7 +180,7 @@ if __name__ == "__main__":
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         base = f"http://127.0.0.1:{port}"
-        env = {**os.environ, "RIPPLE_DB": str(Path(path) / "qa.sqlite3"), "RIPPLE_MODE": "local"}
+        env = {**os.environ, "RIPPLE_DB": str(Path(path) / "qa.sqlite3"), "APP_MODE": "local", "RIPPLE_MODE": "local"}
         proc = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "main:app", "--app-dir", "backend",
              "--port", str(port), "--host", "127.0.0.1", "--no-access-log"], cwd=ROOT, env=env

@@ -22,8 +22,9 @@ import {
   Send,
   type LucideIcon,
 } from 'lucide-react';
+import { isCloud } from '../lib/auth';
 import { api, disruptionName, money } from '../lib/api';
-import type { Actions, Analysis, Disruption, State, Plan } from '../lib/types';
+import type { Actions, Analysis, Disruption, State, Plan, CouncilStep } from '../lib/types';
 import { Modal, Checks, Tile } from './Shared';
 import Graph from './Graph';
 import { WeatherWatch } from './Overview';
@@ -55,7 +56,7 @@ const icons: Record<Kind, LucideIcon> = {
 };
 const amounts: Partial<Record<Kind, [string, number, number]>> = {
   fog_delay: ['Train delay (minutes)', 115, 1440],
-  cold_wave: ['Outdoor temperature (°C)', 5, 25],
+  cold_wave: ['Outdoor temperature below 8°C', 5, 7],
   vip_surge: ['Additional VIP guests', 25, 500],
   guests: ['Additional guests', 25, 10000],
   budget: ['Budget reduction (%)', 20, 100],
@@ -98,9 +99,9 @@ export function Report({
             const a = await api<Analysis>('/disrupt', {
               disruption: payload,
               revision: state.revision,
-              simulate,
+              simulate: simulate || !!state.analysis,
             });
-            if (simulate) preview(a);
+            if (simulate || state.analysis) preview(a);
             else {
               await reload();
               go('Recovery plans');
@@ -112,7 +113,7 @@ export function Report({
         <p className="muted">
           {simulate
             ? 'Test a winter scenario without changing the event or contacting stakeholders.'
-            : 'Run the deterministic constraint solver & Strands Agent triage. Your live event stays untouched until approval.'}
+            : 'Compare two checked recovery plans. Your live event stays untouched until approval.'}
         </p>
         <div className="options">
           {kinds.map((k) => {
@@ -170,8 +171,7 @@ export function Report({
         </label>
         {!simulate && state.analysis && (
           <p className="warning-box">
-            This replaces the current {disruptionName[state.analysis.disruption.type].toLowerCase()}{' '}
-            report and its pending plans.
+            The current report stays saved. Preview this change first, then choose whether to replace it.
           </p>
         )}
         <div className="actions">
@@ -180,7 +180,7 @@ export function Report({
           </button>
           <button className="btn primary" disabled={busy}>
             {simulate ? <FlaskConical /> : <Zap />}
-            {busy ? 'Solving…' : simulate ? 'Simulate impact' : 'Analyse & Triage'}
+            {busy ? 'Solving…' : simulate ? 'Simulate impact' : state.analysis ? 'Preview report' : 'Analyse & Triage'}
           </button>
         </div>
       </form>
@@ -212,7 +212,7 @@ export function StartRecovery({
         <p className="muted">
           {simulate
             ? 'Experiment with a copy of the 300-guest Udaipur event. Compare cost, churn, and constraint checks.'
-            : 'Choose a disruption to run the <200ms constraint solver and AWS Strands triage.'}
+            : 'Choose a disruption to compare recovery plans.'}
         </p>
         <div className="options">
           {kinds.slice(0, 6).map((k) => {
@@ -252,7 +252,7 @@ export function Impact({
   discard: () => void;
   view: () => void;
 }) {
-  const { busy, triggerWinter } = actions;
+  const { busy } = actions;
   const { disruption: d, event, affected, plans, agent } = analysis;
   const critical = event.nodes.filter((n) => n.status === 'critical');
   return (
@@ -262,8 +262,8 @@ export function Impact({
           <div>
             <div className="overline">{sim ? 'What-if simulation' : 'Active disruption'}</div>
             <h2>
-              {disruptionName[d.type]}
-              {d.amount !== undefined
+              {analysis.incident ? d.note : disruptionName[d.type]}
+              {!analysis.incident && d.amount !== undefined
                 ? ' · ' +
                   d.amount +
                   (d.type === 'budget' ? '%' : d.type === 'cold_wave' ? '°C' : d.type.includes('delay') ? ' min' : '')
@@ -281,7 +281,7 @@ export function Impact({
         </div>
         {agent && (
           <div className="callout">
-            <b>Strands Agent Triage:</b> {agent.executive_summary}
+            <b>Council summary ·</b> {agent.executive_summary}
           </div>
         )}
         <p>
@@ -292,9 +292,7 @@ export function Impact({
         {sim && (
           <div className="callout split">
             Your approved event is unchanged.
-            <button className="text-btn" onClick={() => triggerWinter(d)}>
-              Use as live report <ArrowRight />
-            </button>
+            <PreviewAction actions={actions} analysis={analysis} />
           </div>
         )}
       </section>
@@ -315,29 +313,163 @@ function score(p: Plan, mode: number) {
   return [0, p.cost, p.affected, p.minutes, risk[p.risk] * 100001 + p.affected][mode];
 }
 
+export function CouncilFeed({ steps }: { steps: CouncilStep[] }) {
+  return (
+    <ol className="council-feed" aria-live="polite">
+      {steps.map((s) => (
+        <li key={s.step}>
+          <span>{s.step}</span>
+          <div>
+            <div className="step-heading">
+              <b>[{s.agent}]</b> <code>{s.tool}()</code>
+              <time dateTime={s.timestamp}>{new Date(s.timestamp).toLocaleTimeString('en-GB', {timeZone:'Asia/Kolkata'})} IST</time>
+            </div>
+            <p>{s.summary}</p>
+            {s.runtime && <small className="step-runtime">{s.runtime} · {s.duration_ms} ms</small>}
+            {s.advice && <p className="muted">Bedrock · {s.advice}</p>}
+          </div>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function PlanPicker({ choices, active, choose }: { choices: Plan[]; active: Plan; choose: (id: string) => void }) {
+  return (
+    <fieldset className="policy-options">
+      <legend className="sr-only">Choose a recovery plan</legend>
+      {choices.map((p) => (
+        <label key={p.id} className={active.id === p.id ? 'chosen' : ''}>
+          <span className="choice-title">
+            <input type="radio" name="strategy" value={p.id} checked={active.id === p.id} onChange={() => choose(p.id)} />
+            <strong>{p.title}</strong>
+          </span>
+          <span className={'check-count ' + (p.eligible ? 'passed' : 'blocked')}>
+            {p.eligible ? <CheckCircle2 size={14}/> : <XCircle size={14}/>}
+            {p.eligible ? p.checks.length + ' checks passed' : 'Approval blocked'}
+          </span>
+          <dl>
+            {[
+              ['Seats assigned', p.moved_guests],
+              ['Unchanged', p.unchanged_guests],
+              ['Max. delay', p.delay_minutes + ' min'],
+              ['Comfort', p.comfort_score + '/100'],
+              ['Cost impact', money(p.cost_impact ?? p.cost)],
+              ['Violations', p.violations?.length ?? 0],
+            ].map(([title, value]) => <div key={title}><dt>{title}</dt><dd>{value}</dd></div>)}
+          </dl>
+        </label>
+      ))}
+    </fieldset>
+  );
+}
+
+function Drafts({ plan }: { plan: Plan }) {
+  const leads = plan.stakeholder_packets || [];
+  const guests = plan.guest_packets || [];
+  const drafts = [
+    ...guests.map((p) => ({ ...p, key: 'g-' + p.guest_id, label: p.guest_id })),
+    ...leads.map((p) => ({ ...p, key: 's-' + p.stakeholder_id, label: p.role })),
+  ];
+  const [recipient, setRecipient] = useState('');
+  const firstLead = drafts[guests.length];
+  const draft = drafts.find((item) => item.key === recipient) || drafts.find((item) => item.key === 'g-G001') || firstLead || drafts[0];
+  if (!draft) return null;
+  return (
+    <section className="draft-preview stack-small">
+      <div className="split">
+        <h3>Alert preview</h3><span className="muted">{leads.length} leads · {guests.length} guests</span>
+      </div>
+      <select aria-label="Preview recipient" value={draft.key} onChange={(e) => setRecipient(e.target.value)}>
+        {drafts.map((item) => <option value={item.key} key={item.key}>{item.name} · {item.label}</option>)}
+      </select>
+      <p>{draft.en}</p><p lang="hi">{draft.hi}</p>
+    </section>
+  );
+}
+
+function seatChanges(plan: Plan | undefined, total: number, original: number) {
+  const added = plan?.diffs?.new_guests ?? Math.max(0, total - original);
+  return { added, moved: Math.max(0, (plan?.diffs?.guests_moved_count ?? 0) - added) };
+}
+
+function TradeOff({ choices, active, budget, total, original }: {
+  choices: Plan[]; active: Plan; budget: number; total: number; original: number;
+}) {
+  const other = choices.find(p => p.id !== active.id);
+  if (!other || !active.diffs) return null;
+  const outside = Object.values(active.diffs.zone_counts)
+    .filter(z => z.kind === 'OUTDOOR_EXPOSED').reduce((sum, z) => sum + z.after, 0);
+  const cost = active.cost - other.cost;
+  const gain = Math.round(((active.comfort_score || 0) - (other.comfort_score || 0)) * 10) / 10;
+  const { added, moved } = seatChanges(active, total, original);
+  const setup = active.minutes + ' min setup';
+  return (
+    <div className={'decision-note' + (active.eligible ? '' : ' blocked')} aria-live="polite">
+      <div className="split">
+        <b>{active.eligible ? money(budget - active.cost) + ' left in reserve' : 'Resolve failed checks first'}</b>
+        <span>{setup}</span>
+      </div>
+      {active.eligible && <>
+        <p>{added > 0 ? added + ' new guests · ' : ''}{moved} existing guests reseated · {outside} outdoors</p>
+        <p>{!other.eligible ? 'The other strategy is blocked.' : (
+          (cost === 0 ? 'Same cost' : money(Math.abs(cost)) + (cost > 0 ? ' more' : ' less')) +
+          ' than ' + other.title + ' · ' + (gain === 0 ? 'same comfort score' :
+          (gain > 0 ? '+' : '−') + Math.abs(gain) + ' comfort points')
+        )}</p>
+      </>}
+    </div>
+  );
+}
+
+function PreviewAction({ actions, analysis, selected }: { actions: Actions; analysis: Analysis; selected?: string }) {
+  const [confirm, ask] = useState(false);
+  const pending = actions.state.analysis;
+  const publish = () => { ask(false); actions.publishPreview(analysis, selected); };
+  return <>
+    <button className="btn primary" disabled={actions.busy} onClick={() => pending ? ask(true) : publish()}>
+      Use this report <ArrowRight />
+    </button>
+    {confirm && pending && <Modal title="Replace the pending report?" close={() => ask(false)}>
+      <p>This replaces the pending plans for <b>{pending.disruption.note || disruptionName[pending.disruption.type]}</b>.
+        Your approved seating, schedule and budget stay unchanged until approval.</p>
+      <div className="actions">
+        <button className="btn" onClick={() => ask(false)}>Keep current report</button>
+        <button className="btn primary" disabled={actions.busy} onClick={publish}>Replace report</button>
+      </div>
+    </Modal>}
+  </>;
+}
+
+
 export function Planner({
   actions,
   analysis,
   sim,
   back,
+  preferred,
 }: {
   actions: Actions;
   analysis: Analysis;
   sim: boolean;
   back: () => void;
+  preferred?: string;
 }) {
-  const { state, setState, run, busy, go, notify, triggerWinter } = actions;
+  const { state, setState, run, busy, go, notify } = actions;
   const [order, sort] = useState(0);
   const [selected, select] = useState<string | null>(null);
   const [confirm, ask] = useState(false);
   const { disruption, plans, event, agent } = analysis;
-  const recommended = plans.find((p) => p.eligible) || plans[0];
+  const choices = plans.filter((p) => p.plan_variant);
+  const [strategy, choose] = useState(preferred || analysis.planId);
+  const recommended = choices.find((p) => p.id === strategy) || plans.find((p) => p.eligible) || plans[0];
   const plan = plans.find((p) => p.id === selected);
+  const seats = seatChanges(plan, event.guests, state.event.guests);
   const close = () => {
     select(null);
     ask(false);
   };
-  const sorted = [...plans].sort((a, b) =>
+  const sorted = plans.filter((p) => !p.plan_variant).sort((a, b) =>
     order === 0 ? 0 : Number(b.eligible) - Number(a.eligible) || score(a, order) - score(b, order),
   );
   const approve = (p: Plan) =>
@@ -348,7 +480,7 @@ export function Planner({
       setState(s);
       close();
       go('Overview');
-      notify(`Version ${s.version} approved & broadcast via SNS. Manifest exported & guest passes updated!`);
+      notify('Version ' + s.version + ' approved. Guest passes and assignments updated.');
     });
 
   return (
@@ -360,92 +492,60 @@ export function Planner({
               ← Impact graph
             </button>
             <h2 className="mt-2">
-              {disruptionName[disruption.type]}
+              {analysis.incident ? 'Incident response' : disruptionName[disruption.type]}
               {sim ? ' · Simulation' : ''}
             </h2>
           </div>
-          <div className="actions">
-            {!sim && recommended?.eligible && (
-              <button
-                className="btn primary"
-                disabled={busy}
-                onClick={() => {
-                  select(recommended.id);
-                  ask(true);
-                }}
-              >
-                <Send />
-                Approve & Broadcast via SNS
-              </button>
-            )}
-            <label className="field">
-              Preference
-              <select value={order} onChange={(e) => sort(Number(e.target.value))}>
-                {sortModes.map((m, i) => (
-                  <option key={m} value={i}>
-                    {m}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
+          <span className="badge ok">{agent?.source === 'strands-bedrock' ? 'Strands + Bedrock' :
+            agent?.tool_calls ? 'Strands SDK · Local' : 'Local planner'}</span>
         </div>
+        {analysis.incident && <p className="report-summary">
+          {disruption.note}
+          <strong>{[analysis.incident.vendor, analysis.incident.zone, analysis.incident.arrival_leg,
+            analysis.incident.timeline_node,
+            analysis.incident.delay_minutes ? '+' + analysis.incident.delay_minutes + ' min' : '',
+            analysis.incident.guest_delta ? '+' + analysis.incident.guest_delta + ' guests' : '',
+          ].filter(Boolean).join(' · ')}</strong>
+        </p>}
         <div className="meta">
-          <span>
-            <Sparkles />
-            {agent?.source === 'strands-bedrock'
-              ? 'AWS Strands + Amazon Bedrock'
-              : 'AWS Strands SDK + Deterministic Solver'}
-          </span>
+          {analysis.ml_risk && <span><Sparkles /> {analysis.ml_risk.temperature_c}°C · {analysis.ml_risk.scenario_override ? 'Scenario' :
+            analysis.ml_risk.source === 'open-meteo-live' ? 'Live forecast' : 'Fallback'}</span>}
           <span>{money(event.budget)} reserve</span>
-          <span>{analysis.execution_ms ?? recommended?.execution_ms ?? 5} ms solve</span>
+          <span>{analysis.execution_ms ?? recommended?.execution_ms} ms solve</span>
           <span>{event.guests} guests</span>
         </div>
 
-        {agent && (
+        {choices.length > 0 && <PlanPicker choices={choices} active={recommended} choose={choose} />}
+        <TradeOff choices={choices} active={recommended} budget={event.budget} total={event.guests} original={state.event.guests} />
+        <div className="choice-detail stack-small">
+          <p><b>{recommended.title}</b> · {recommended.summary}</p>
+          {recommended.violations?.map((v) => <p key={v} className="error">{v}</p>)}
+          <div className="split">
+            <button className="text-btn" onClick={() => select(recommended.id)}><ShieldCheck /> Review checks</button>
+            {sim && <PreviewAction analysis={analysis} actions={actions} selected={recommended.id} />}
+            {!sim && <button className="btn primary" disabled={busy || !recommended.eligible}
+              onClick={() => { select(recommended.id); ask(true); }}>
+              <Send />{recommended.eligible ? (isCloud ? 'Approve & Broadcast via SNS' : 'Approve plan') : 'Approval blocked'}
+            </button>}
+          </div>
+        </div>
+        {analysis.council_trace && (
           <div className="strands-box stack-small">
             <div className="split">
-              <strong className="flex items-center gap-2">
-                <Bot size={17} />
-                Strands Agent Triage & Tool Trace
-              </strong>
-              <span className="badge ok">0 Conflicts · Human Gate Ready</span>
+              <h3 className="flex items-center gap-2"><Bot size={18}/> Council activity</h3>
+              {!!agent?.tool_calls && <span className="badge ok">{agent.tool_calls} Strands tool calls</span>}
             </div>
-            <p>{agent.executive_summary}</p>
-            <div className="trace-steps">
-              {agent.tool_trace.map((step) => (
-                <div className="trace-step" key={step.tool}>
-                  <code>{step.tool}()</code>
-                  <p>{step.summary}</p>
-                </div>
-              ))}
-            </div>
-            {agent.stakeholder_packets.length > 0 && (
-              <details>
-                <summary>
-                  Preview {agent.stakeholder_packets.length} targeted WhatsApp/SNS stakeholder drafts
-                </summary>
-                <div className="stack-small mt-3">
-                  {agent.stakeholder_packets.map((pkt) => (
-                    <div key={pkt.stakeholder_id} className="callout">
-                      <b>
-                        {pkt.name} ({pkt.role})
-                      </b>{' '}
-                      · <span className="muted">{pkt.channel}</span>
-                      <p className="mt-1">{pkt.message}</p>
-                    </div>
-                  ))}
-                </div>
-              </details>
-            )}
+            {agent?.tool_calls && agent.source !== 'strands-bedrock' ?
+              <p className="muted">AWS Strands runs the tools. Python checks every plan. {isCloud ? 'Bedrock advice unavailable.' : 'Local demo · No cloud calls.'}</p> : null}
+            <CouncilFeed steps={analysis.council_trace} />
           </div>
         )}
-
+        <Drafts plan={recommended} key={recommended.id} />
         {recommended?.diffs && (
           <details open>
             <summary>
-              Before vs. After Diffs · {recommended.diffs.guests_moved_count} relocated,{' '}
-              {recommended.diffs.unchanged_guests} untouched (minimal churn)
+              Before and after · {recommended.diffs.guests_moved_count} seats assigned,{' '}
+              {recommended.diffs.unchanged_guests} unchanged
             </summary>
             <div className="diff-grid mt-3">
               <div>
@@ -478,8 +578,10 @@ export function Planner({
               <div className="stack-small">
                 <h3>Constraint & Timeline Verification</h3>
                 <p className="muted">
-                  ✓ {recommended.diffs.exclude_pairs_verified} rival exclude-pairs verified (0 conflicts) ·{' '}
-                  {recommended.diffs.elderly_wheelchair_indoor} elderly/wheelchair indoor near exits
+                  {recommended.diffs.exclude_pairs_verified} rival pairs checked ·{' '}
+                  {recommended.diffs.elderly_wheelchair_indoor} older and wheelchair guests indoors
+                  {recommended.diffs.heater_kw !== undefined &&
+                    ` · ${recommended.diffs.heater_kw}/${recommended.diffs.available_kw} kW heater power`}
                 </p>
                 {recommended.diffs.shuttle_updates.map((s) => (
                   <div key={s.id} className="callout">
@@ -507,17 +609,16 @@ export function Planner({
           </details>
         )}
 
-        {sim && (
-          <div className="callout split">
-            Only reported disruptions can be approved.
-            <button className="text-btn" onClick={() => triggerWinter(disruption)}>
-              Convert to live report <ArrowRight />
-            </button>
-          </div>
-        )}
         {analysis.message && <p className="warning-box">{analysis.message}</p>}
       </section>
 
+      {sorted.length > 0 && <details className="other-options card section">
+        <summary>Other recovery options ({sorted.length})</summary>
+        <label className="field my-3">Sort by
+          <select value={order} onChange={(e) => sort(Number(e.target.value))}>
+            {sortModes.map((m, i) => <option key={m} value={i}>{m}</option>)}
+          </select>
+        </label>
       <div className="plan-grid">
         {sorted.map((p) => {
           const failures = p.checks.filter((c) => !c.passed);
@@ -542,7 +643,7 @@ export function Planner({
                 {[
                   ['Extra cost', money(p.cost)],
                   ['Setup', p.minutes + ' min'],
-                  ['Guests moved', p.diffs?.guests_moved_count ?? p.affected],
+                  [p.diffs ? 'Seats assigned' : 'Guests affected', p.diffs?.guests_moved_count ?? p.affected],
                   ['Risk', p.risk],
                 ].map(([name, value]) => (
                   <div key={name}>
@@ -567,21 +668,33 @@ export function Planner({
         })}
       </div>
 
+      </details>}
+
       {plan && (
         <Modal
-          title={confirm ? 'Approve & Broadcast ' + plan.title + '?' : 'Plan validation · ' + plan.title}
+          title={confirm ? (isCloud ? 'Approve & Broadcast ' : 'Approve ') + plan.title + '?' : 'Plan validation · ' + plan.title}
           close={close}
           wide
         >
           {confirm ? (
             <>
-              <p>
-                Version {state.version + 1} commits {plan.diffs?.guests_moved_count ?? 0} guest move(s),
-                exports the S3/local manifest, resumes Step Functions (<code>SendTaskSuccess</code>),
-                and broadcasts targeted alerts via SNS.
-              </p>
+              <div className="approval-summary">
+                <b>Changes in version {state.version + 1}</b>
+                {seats.added > 0 && <span>New guests seated · {seats.added}</span>}
+                {seats.moved > 0 && <span>Existing guests reseated · {seats.moved}</span>}
+                {plan.diffs?.timeline_shifts.map(t => (
+                  <div key={t.id}><span>{t.title}</span><strong>{t.before_time} → {t.after_time} IST</strong></div>
+                ))}
+                {plan.diffs?.shuttle_updates.map(s => (
+                  <div key={s.id}><span>{s.train_leg} · {s.vans} vans</span><strong>{s.before_time} → {s.after_time} IST</strong></div>
+                ))}
+                <span>Reserve · {money(event.budget)} → {money(event.budget - plan.cost)}</span>
+              </div>
+              <p>{isCloud ? 'Ripple will request an S3 export, workflow completion and an SNS approval notice.'
+                : 'Local mode saves a manifest on this computer. No messages will be sent.'}</p>
               <p className="callout">
-                Deducts {money(plan.cost)} from reserve. All live guest QR passes and vendor portals update immediately.
+                This plan uses {money(plan.cost)} from the reserve.
+                Guest passes and team assignments update after approval.
               </p>
               <div className="actions">
                 <button className="btn" onClick={() => ask(false)}>
@@ -589,7 +702,7 @@ export function Planner({
                 </button>
                 <button className="btn primary" disabled={busy} onClick={() => approve(plan)}>
                   <Send />
-                  Approve & Broadcast via SNS
+                  {isCloud ? 'Approve & Broadcast via SNS' : 'Confirm approval'}
                 </button>
               </div>
             </>
@@ -623,7 +736,7 @@ export function Planner({
                     className="btn primary"
                     onClick={() => ask(true)}
                   >
-                    {plan.eligible ? 'Approve & Broadcast via SNS' : 'Approval blocked'}
+                    {plan.eligible ? (isCloud ? 'Approve & Broadcast via SNS' : 'Approve plan') : 'Approval blocked'}
                   </button>
                 )}
               </div>

@@ -3,9 +3,12 @@ export async function request(
   path: string,
   body?: unknown,
   method = body === undefined ? 'GET' : 'POST',
+  guestToken?: string,
 ) {
   const headers: Record<string, string> = {};
-  if (!path.startsWith('/portal/')) {
+  if (path.startsWith('/pass/')) {
+    if (guestToken) headers.Authorization = 'RipplePass ' + guestToken;
+  } else if (!path.startsWith('/portal/')) {
     const token = await getToken();
     if (token) headers.Authorization = 'Bearer ' + token;
   }
@@ -28,8 +31,8 @@ export async function request(
   }
   return response;
 }
-export async function api<T>(path: string, body?: unknown, method?: string): Promise<T> {
-  const response = await request(path, body, method);
+export async function api<T>(path: string, body?: unknown, method?: string, guestToken?: string): Promise<T> {
+  const response = await request(path, body, method, guestToken);
   return response.json();
 }
 export const prettyDate = (date: string) =>

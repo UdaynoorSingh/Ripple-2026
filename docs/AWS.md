@@ -45,13 +45,13 @@ Or connect your Git repository to AWS Amplify using `amplify.yml` and set the 4 
 ## 4. Live AWS Console Proof Checklist (For 2:45 Demo)
 
 1. **AWS Step Functions (`RippleApprovalFlow`):**
-   - Trigger `Simulate Cold Wave (Temp → 5°C)` from the UI (`POST /api/disrupt`).
+   - Select **Cold wave 5°C**, choose **Zero-Cold-Risk**, then **Use this report**. A preview alone leaves the approval workflow untouched.
    - Open Step Functions in `ap-south-1` → click the running execution → show `AwaitOrganizerApproval` paused at `.waitForTaskToken`.
    - Click **Approve & Broadcast via SNS** in Ripple (`POST /api/approve/{plan_id}`) → refresh Step Functions to show `SendTaskSuccess` and `BroadcastConfirmation` turning green.
 2. **Amazon DynamoDB (`RippleStateTable`):**
    - Show the single-table item with incremented `revision`, compressed 300-guest state, and `ConditionExpression` optimistic locking.
 3. **Amazon S3 & SNS:**
-   - Show the exported `manifest-v2-indoor_relocate.json` object in `DocumentsBucket` under `*/manifests/`.
+   - For a first approval of Zero-Cold-Risk, show `manifest-v2-zero_cold_risk.json` under `*/manifests/`. Keep guest data and private pass links off screen.
    - Show SNS topic delivery metrics / email alert from `Notifications`.
 4. **Amazon CloudWatch Logs:**
    - Show `/aws/lambda/<ApiFunction>` and `/aws/lambda/<PlannerFunction>` logs confirming deterministic solve latency and Strands Agent execution.

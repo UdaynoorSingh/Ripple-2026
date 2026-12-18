@@ -1,6 +1,7 @@
 """Wire formats, 300-guest Udaipur winter wedding seed, health checks, and versioning."""
 
 from datetime import UTC, date as CalendarDate, datetime, timedelta, timezone
+import secrets
 from typing import Annotated, Literal
 
 import networkx as nx
@@ -17,7 +18,7 @@ BASIC_NODES = {
     "decor": ("Decor", "Finish mandap & courtyard brass lamps by 4:30 PM IST"),
     "transport": ("Shuttle fleet", "12-seat palace shuttles for Shatabdi 12013 & airport arrivals"),
     "guests": ("Guests & passes", "300 guests · QR passes & rival-pair table rules enforced"),
-    "access": ("Accessibility", "Step-free exit tables reserved for 28 elderly & wheelchair guests"),
+    "access": ("Accessibility", "Prioritise step-free routes and available exit tables for guests who need them"),
     "counters": ("Food counters", "Four live winter counters + heated chai & soup stations"),
     "power": ("Power & heaters", "Mains + 2 backup generators powering 18 zone heaters"),
     "lighting": ("Lighting", "Warm string lights & fog beacons along palace driveway"),
@@ -111,6 +112,7 @@ class GuestRecord(Input):
     checked_in: bool = False
     needs_assistance: bool = False
     alert_reason: str = ""
+    checkin_note: Short = ""
 
 
 class ShuttleWave(Input):
@@ -128,6 +130,7 @@ class TimelineTask(Input):
     title: str
     node_id: str
     start_time: str
+    day_offset: int = Field(default=0, ge=0)
     duration_min: int = Field(ge=5, le=720)
     depends_on: list[str] = Field(default_factory=list)
     status: Literal["ok", "warning", "critical", "resolved"] = "ok"
@@ -146,6 +149,7 @@ class Event(Input):
     indoorCapacity: int = Field(ge=0, le=100_000)
     accessible: bool
     temperature: int = Field(default=14, ge=-30, le=60)
+    power_kw: int = Field(default=60, ge=0, le=5000)
     resources: list[Label] = Field(max_length=32)
     requiredResources: list[Label] = Field(default_factory=list, max_length=32)
     unavailable: list[Identifier] = Field(max_length=64)
@@ -191,6 +195,7 @@ class Disruption(Input):
         "rain", "fog", "guests", "vendor", "delay", "budget", "custom",
     ]
     nodeId: Identifier | None = None
+    taskId: Identifier | None = None
     amount: int | None = Field(default=None, ge=-30, le=100_000)
     note: Short = ""
 
@@ -201,7 +206,20 @@ class Analyze(Revision):
 
 
 class Approve(Revision):
-    planId: Label
+    planId: Label | None = None
+    plan_variant: Literal["min_churn", "zero_cold_risk"] | None = None
+
+    @model_validator(mode="after")
+    def require_choice(self):
+        if bool(self.planId) == bool(self.plan_variant):
+            raise ValueError("Select one plan ID or plan variant.")
+        return self
+
+
+class Incident(Input):
+    text: Annotated[str, StringConstraints(min_length=1, max_length=500, strip_whitespace=True)]
+    revision: int | None = Field(default=None, ge=1)
+    simulate: bool = False
 
 
 class Restore(Revision):
@@ -398,7 +416,7 @@ def _seed_guests_and_shuttles():
     guests[0]["zone_id"], guests[0]["table_id"] = "Lawn-A", "LA1"
     guests[180]["zone_id"], guests[180]["table_id"] = "Hall-A", "A1"
     guests[2]["zone_id"], guests[2]["table_id"] = "Lawn-A", "LA2"
-    guests[181]["zone_id"], guests[181]["table_id"] = "Hall-A", "A1"
+    guests[190]["zone_id"], guests[190]["table_id"] = "Hall-A", "A1"
 
     return guests, list(shuttles.values())
 
@@ -478,6 +496,7 @@ def initial_state(resources, demo):
         "indoorCapacity": 300,
         "accessible": True,
         "temperature": 14,
+        "power_kw": 60,
         "resources": list(resources),
         "requiredResources": [],
         "unavailable": [],
@@ -592,6 +611,12 @@ def assignment(event, stakeholder):
 
 def new_version(state, event, title, plan=None):
     previous = state["event"]
+    if state.get("_pass_secret"):
+        # A later RSVP may reuse a retired ID. Its former link must stay invalid.
+        ids = {g["id"] for g in event.get("guests_manifest", [])}
+        for guest in previous.get("guests_manifest", []):
+            if guest["id"] not in ids:
+                state.setdefault("_pass_revocations", {})[guest["id"]] = secrets.token_hex(16)
     state["event"] = event
     state["version"] += 1
     state["analysis"] = None

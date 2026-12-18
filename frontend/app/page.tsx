@@ -2,6 +2,8 @@
 import { useEffect, useState, useCallback } from 'react';
 import {
   LayoutDashboard,
+  Search,
+  Ticket,
   Network,
   CalendarCog,
   UsersRound,
@@ -23,21 +25,19 @@ import {
   CircleCheck,
   ChevronRight,
   LifeBuoy,
-  CloudFog,
-  ThermometerSnowflake,
-  UserPlus,
   type LucideIcon,
 } from 'lucide-react';
-import type { Page, Actions, State, Disruption, Analysis } from '../lib/types';
-import { api, labels, disruptionName } from '../lib/api';
+import type { Page, Actions, State, Disruption, Analysis, CouncilStep } from '../lib/types';
+import { api, request, labels, disruptionName } from '../lib/api';
 import { signedIn, signOut, isCloud } from '../lib/auth';
 import { Brand, Modal } from '../components/Shared';
 import Login from '../components/Login';
 import Overview, { Active } from '../components/Overview';
 import Graph from '../components/Graph';
-import { Report, Impact, Planner, StartRecovery } from '../components/Recovery';
+import { Report, Impact, Planner, StartRecovery, CouncilFeed } from '../components/Recovery';
 import { PortalPage, Stakeholders } from '../components/Stakeholders';
 import Timeline from '../components/Timeline';
+import WorkspaceSearch from '../components/WorkspaceSearch';
 import Builder from '../components/Builder';
 
 const groups: { name: string; items: [Page, LucideIcon][] }[] = [
@@ -46,9 +46,9 @@ const groups: { name: string; items: [Page, LucideIcon][] }[] = [
     items: [
       ['Overview', LayoutDashboard],
       ['Ripple graph', Network],
-      ['Event builder', CalendarCog],
-      ['Stakeholders', UsersRound],
       ['Timeline', History],
+      ['Stakeholders', UsersRound],
+      ['Event builder', CalendarCog],
     ],
   },
   {
@@ -105,7 +105,25 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
   const [state, set] = useState<State>();
   const [menu, openMenu] = useState(false);
   const [collapsed, collapse] = useState(false);
-  const [dialog, setDialog] = useState<'guide' | 'alerts' | 'account' | 'dismiss'>();
+  const [dialog, setDialog] = useState<'guide' | 'alerts' | 'account' | 'dismiss' | 'search'>();
+  useEffect(() => {
+    function shortcuts(e: KeyboardEvent) {
+      if (e.key === 'Escape' && menu) openMenu(false);
+      if (e.key.toLowerCase() === 'k' && (e.ctrlKey || e.metaKey) && !document.querySelector('dialog[open]')) {
+        e.preventDefault();
+        openMenu(false);
+        setDialog('search');
+      }
+    }
+    const wide = window.matchMedia('(min-width: 961px)');
+    const dismiss = () => { if (wide.matches) openMenu(false); };
+    window.addEventListener('keydown', shortcuts);
+    wide.addEventListener('change', dismiss);
+    return () => {
+      window.removeEventListener('keydown', shortcuts);
+      wide.removeEventListener('change', dismiss);
+    };
+  }, [menu]);
   const [scenario, setScenario] = useState<Scenario>();
   const [simulation, simulate] = useState<Analysis>();
   const [compare, setCompare] = useState(false);
@@ -116,7 +134,7 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
   const [readRevision, read] = useState(0);
   const close = () => setDialog(undefined);
   const setState = useCallback(
-    (s: State) => set((prev) => (prev && prev.revision >= s.revision ? prev : s)),
+    (s: State) => set((prev) => (prev && prev.revision > s.revision ? prev : s)),
     [],
   );
   const reload = useCallback(async () => {
@@ -139,12 +157,31 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
     }
   };
   useEffect(() => {
-    void run(reload);
-  }, []);
+    let mounted = true;
+    void reload().catch((e: Error) => {
+      if (!mounted) return;
+      if (!signedIn()) logout();
+      else fail(e.message);
+    });
+    return () => { mounted = false; };
+  }, [reload, logout]);
+  const revision = state?.revision;
   useEffect(() => {
-    if (scenario || dialog || busy || page === 'Event builder' || page === 'Recovery plans') return;
+    if (!revision || scenario || dialog || busy || page === 'Event builder' || page === 'Recovery plans') return;
+    let inFlight = false;
     const update = () => {
-      if (!document.hidden && !document.querySelector('dialog[open]')) void reload().catch(() => {});
+      if (inFlight || document.hidden || document.querySelector('dialog[open]')) return;
+      inFlight = true;
+      type Tick = Pick<State, 'revision' | 'ml_risk'> & { unchanged: true };
+      void api<State | Tick>('/state?since=' + revision).then((result) => {
+        if (!('unchanged' in result)) return setState(result);
+        set(prev => {
+          if (!prev || prev.revision !== result.revision) return prev;
+          if (prev.ml_risk?.data_age_minutes === result.ml_risk?.data_age_minutes &&
+              prev.ml_risk?.is_stale === result.ml_risk?.is_stale) return prev;
+          return { ...prev, ml_risk: result.ml_risk };
+        });
+      }).catch(() => {}).finally(() => { inFlight = false; });
     };
     const timer = setInterval(update, 12000);
     window.addEventListener('focus', update);
@@ -152,7 +189,7 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
       clearInterval(timer);
       window.removeEventListener('focus', update);
     };
-  }, [page, scenario, dialog, busy, reload]);
+  }, [page, scenario, dialog, busy, revision, setState]);
   useEffect(() => {
     if (notice) {
       const timer = setTimeout(() => notify(''), 4500);
@@ -163,6 +200,7 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
     close();
     openMenu(false);
     setCompare(false);
+    setPassTab(false);
     show(p);
     notify('');
     if (location.hash.slice(1) !== slug(p)) location.hash = slug(p);
@@ -173,20 +211,76 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
     openMenu(false);
     setScenario({ simulate: sim, disruption: d });
   };
-  const triggerWinter = (disruption: Disruption) => {
+  const [drawer, setDrawer] = useState(false);
+  const [steps, setSteps] = useState<CouncilStep[]>([]);
+  const [planning, setPlanning] = useState(false);
+  const [preview, setPreview] = useState<Analysis>();
+  const [preferred, setPreferred] = useState<string>();
+  const [passTab, setPassTab] = useState<boolean | string>(false);
+  const [passKey, refreshPass] = useState(0);
+  const startCouncil = (input: { text: string } | { disruption: Disruption }, dryRun: boolean, variant?: string) => {
+    if (busy || !state) return;
     close();
     openMenu(false);
+    setDrawer(true);
+    setPreview(undefined);
+    setPreferred(variant);
+    setSteps([]);
+    setPlanning(true);
     void run(async () => {
-      await api<Analysis>('/disrupt', {
-        disruption,
-        revision: state?.revision,
-        simulate: false,
-      });
-      await reload();
-      go('Recovery plans');
-      notify(`Triaged ${disruptionName[disruption.type]} via Strands Agent & Constraint Solver`);
+      try {
+        const route = 'text' in input ? '/incident' : '/disrupt';
+        const response = await request(route + (isCloud ? '' : '?stream=true'), {
+          ...input, revision: state.revision, simulate: dryRun,
+        });
+        let result: Analysis | undefined;
+        if (response.headers.get('content-type')?.includes('ndjson') && response.body) {
+          const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+          let buffer = '';
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += value;
+            const rows = buffer.split('\n');
+            buffer = rows.pop() || '';
+            for (const row of rows) {
+              const entry = JSON.parse(row);
+              if (entry.error) throw new Error(entry.error);
+              if (entry.step) setSteps((before) => [...before, entry.step]);
+              if (entry.analysis) result = entry.analysis;
+            }
+          }
+        } else {
+          result = await response.json();
+        }
+        if (!result) throw new Error('The connection was interrupted. Review the current report before retrying.');
+        if (dryRun) {
+          setPreview(result);
+          simulate(result);
+        } else {
+          await reload();
+        }
+      } catch (err) {
+        setDrawer(false);
+        throw err;
+      } finally {
+        setPlanning(false);
+      }
     });
   };
+  const triggerWinter = (disruption: Disruption) => startCouncil({ disruption }, true);
+  const submitIncident = (text: string) => startCouncil({ text }, Boolean(state?.analysis));
+  const publishPreview = (a: Analysis, variant?: string) => {
+    const { type, taskId, amount, nodeId, note } = a.disruption;
+    startCouncil(a.incident && !taskId ? { text: note || '' } :
+      { disruption: { type, amount, taskId, nodeId, note } }, false, variant);
+  };
+  const chooseGuest = (target: string | true) => {
+    go('Stakeholders');
+    setPassTab(target);
+    refreshPass(current => current + 1);
+  };
+  const openPass = () => chooseGuest(true);
   if (!state)
     return error ? (
       <main className="splash">
@@ -199,12 +293,15 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
     ) : (
       <Splash />
     );
-  const actions: Actions = { state, setState, go, report, triggerWinter, run, busy, reload, notify };
+  const actions: Actions = { state, setState, go, report, triggerWinter, submitIncident, publishPreview, openPass, run, busy, reload, notify };
   const { analysis, event, weather } = state;
+  const drawerAnalysis = preview || analysis;
   const sim = page === 'Simulation lab';
   const current = sim ? simulation : analysis;
   const issues = state.stakeholders.filter((s) => s.status === 'issue' || s.status === 'assistance');
+  const requests = event.guests_manifest?.filter(g => g.needs_assistance).length || 0;
   const alerts =
+    requests > 0 ||
     !!(weather && (weather.rain >= 60 || /fog/i.test(weather.description))) ||
     !!analysis ||
     issues.length > 0;
@@ -218,27 +315,33 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
     ],
     [
       'Trigger a winter disruption',
-      'Use any 1-click winter trigger in the header (Fog Delay, Cold Wave 5°C, or +25 VIPs).',
+      'Preview a 5°C cold wave. Choose Use this report to make it the current incident.',
       !!analysis || state.versions.some((v) => v.plan),
       () => triggerWinter({ type: 'cold_wave', amount: 5 }),
     ],
     [
       'Review Strands & Approve',
-      'Inspect the Strands Agent trace, Before/After diffs, and click Approve & Broadcast via SNS.',
+      'Compare both plans, read the council notes and check the bilingual drafts before approval.',
       state.versions.some((v) => v.plan),
       () => go('Recovery plans'),
     ],
     [
       'Open Live Guest QR Pass',
-      'Check Dadi Maa (G001) moved indoors near exit and tap I’ve Landed / Need Assistance.',
-      state.event.guests_manifest?.some((g) => g.checked_in || g.needs_assistance) ?? false,
-      () => go('Stakeholders'),
+      'Check Dadi Maa’s assigned table and shuttle. Use the pass to request assistance.',
+      state.event.guests_manifest?.some((g) => g.id === 'G001' && g.checked_in) ?? false,
+      openPass,
     ],
     [
       'Check vendor links',
       'Create a private link for Catering or Transport to collect acknowledgements.',
       state.stakeholders.some((s) => s.expiresAt),
       () => go('Stakeholders'),
+    ],
+    [
+      'Test a delay',
+      'Select a stage on the timeline to see its buffer and how a delay affects the finish.',
+      false,
+      () => go('Timeline'),
     ],
   ];
   return (
@@ -255,7 +358,7 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
             <X />
           </button>
         </div>
-        <nav>
+        <nav aria-label="Workspace">
           {groups.map((group) => (
             <div className="nav-group" key={group.name}>
               <span className="nav-title">{group.name}</span>
@@ -309,12 +412,13 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
           </button>
         </div>
       </aside>
-      <div className="main">
+      <div className="main" inert={menu}>
         <header className="topbar">
           <div className="top-title">
             <button
               className="icon-btn mobile"
               aria-label="Open navigation"
+              aria-expanded={menu}
               onClick={() => openMenu(true)}
             >
               <Menu />
@@ -322,6 +426,7 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
             <button
               className="icon-btn desktop"
               aria-label="Toggle sidebar"
+              aria-expanded={!collapsed}
               onClick={() => collapse(!collapsed)}
             >
               <MenuIcon />
@@ -329,50 +434,10 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
             <h1>{page}</h1>
           </div>
           <div className="head-actions">
-            <div className="winter-bar hidden xl:flex">
-              <button
-                className="trigger-btn"
-                disabled={busy}
-                onClick={() =>
-                  triggerWinter({
-                    type: 'fog_delay',
-                    amount: 115,
-                    note: 'Dense Udaipur fog delayed Shatabdi 12013 by +115 minutes.',
-                  })
-                }
-              >
-                <CloudFog />
-                <span>Simulate Fog Delay (Train +115m)</span>
-              </button>
-              <button
-                className="trigger-btn"
-                disabled={busy}
-                onClick={() =>
-                  triggerWinter({
-                    type: 'cold_wave',
-                    amount: 5,
-                    note: 'Cold wave dropped outdoor lawn temperature to 5°C (<8°C).',
-                  })
-                }
-              >
-                <ThermometerSnowflake />
-                <span>Simulate Cold Wave (Temp → 5°C)</span>
-              </button>
-              <button
-                className="trigger-btn"
-                disabled={busy}
-                onClick={() =>
-                  triggerWinter({
-                    type: 'vip_surge',
-                    amount: 25,
-                    note: '+25 late VIP RSVPs confirmed for evening ceremonies.',
-                  })
-                }
-              >
-                <UserPlus />
-                <span>Simulate +25 VIP RSVPs</span>
-              </button>
-            </div>
+            <button className="search-toggle" aria-label="Search workspace" aria-keyshortcuts="Control+k Meta+k"
+              title="Search pages and guests" onClick={() => setDialog('search')}>
+              <Search size={17} /><span>Search</span><kbd>Ctrl K</kbd>
+            </button>
             <button className="btn sim-btn" aria-label="Simulate" onClick={() => report(true)}>
               <FlaskConical />
               <span>Simulate</span>
@@ -396,50 +461,6 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
           </div>
         </header>
         <main className="content" key={page}>
-          <div className="winter-bar xl:hidden">
-            <button
-              className="trigger-btn"
-              disabled={busy}
-              onClick={() =>
-                triggerWinter({
-                  type: 'fog_delay',
-                  amount: 115,
-                  note: 'Dense Udaipur fog delayed Shatabdi 12013 by +115 minutes.',
-                })
-              }
-            >
-              <CloudFog />
-              <span>Simulate Fog Delay (Train +115m)</span>
-            </button>
-            <button
-              className="trigger-btn"
-              disabled={busy}
-              onClick={() =>
-                triggerWinter({
-                  type: 'cold_wave',
-                  amount: 5,
-                  note: 'Cold wave dropped outdoor lawn temperature to 5°C (<8°C).',
-                })
-              }
-            >
-              <ThermometerSnowflake />
-              <span>Simulate Cold Wave (Temp → 5°C)</span>
-            </button>
-            <button
-              className="trigger-btn"
-              disabled={busy}
-              onClick={() =>
-                triggerWinter({
-                  type: 'vip_surge',
-                  amount: 25,
-                  note: '+25 late VIP RSVPs confirmed for evening ceremonies.',
-                })
-              }
-            >
-              <UserPlus />
-              <span>Simulate +25 VIP RSVPs</span>
-            </button>
-          </div>
           {page === 'Overview' && <Overview {...actions} />}
           {page === 'Ripple graph' && (
             <>
@@ -452,14 +473,14 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
             </>
           )}
           {page === 'Event builder' && <Builder {...actions} />}
-          {page === 'Stakeholders' && <Stakeholders {...actions} />}
+          {page === 'Stakeholders' && <Stakeholders key={passKey} {...actions} pass={passTab} onPassChange={setPassTab} />}
           {page === 'Timeline' && <Timeline {...actions} />}
           {(sim || page === 'Disruptions' || page === 'Recovery plans') &&
             (!current ? (
               <StartRecovery actions={actions} simulate={sim} planner={page === 'Recovery plans'} />
             ) : page === 'Recovery plans' || (sim && compare) ? (
               <Planner
-                key={JSON.stringify(current.disruption)}
+                key={sim ? JSON.stringify(current.disruption) : state.revision}
                 actions={actions}
                 analysis={current}
                 sim={sim}
@@ -475,7 +496,30 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
               />
             ))}
         </main>
+        <nav className="bottom-nav" aria-label="Quick access">
+          <button onClick={() => go('Overview')} aria-label="Go to overview" aria-current={page === 'Overview' ? 'page' : undefined}><LayoutDashboard />Home</button>
+          <button onClick={() => go('Ripple graph')} aria-label="Go to graph" aria-current={page === 'Ripple graph' ? 'page' : undefined}><Network />Graph</button>
+          <button onClick={() => go('Timeline')} aria-label="Go to timeline" aria-current={page === 'Timeline' ? 'page' : undefined}><History />Timeline</button>
+          <button onClick={() => go('Recovery plans')} aria-label="Go to plans" aria-current={page === 'Recovery plans' ? 'page' : undefined}><ShieldCheck />Plans</button>
+          <button onClick={openPass} aria-label="Go to guest passes" aria-current={page === 'Stakeholders' && passTab ? 'page' : undefined}><Ticket />Passes</button>
+        </nav>
       </div>
+      {dialog === 'search' && <WorkspaceSearch pages={groups.flatMap(g => g.items)}
+        guests={event.guests_manifest || []} close={close} go={go} guest={chooseGuest} />}
+      {drawer && (
+        <Modal title={preview ? 'Simulation · No changes saved' : 'Recovery council'} drawer close={() => setDrawer(false)}>
+          {planning ? (
+            <div className="stack">
+              <p role="status">Checking the forecast, seating and schedule…</p>
+              <CouncilFeed steps={steps} />
+            </div>
+          ) : drawerAnalysis && (
+            <Planner key={state.revision} actions={{ ...actions, go: (p) => { setDrawer(false); go(p); } }}
+              analysis={drawerAnalysis} sim={!!preview} preferred={preferred}
+              back={() => { setDrawer(false); go(preview ? 'Simulation lab' : 'Disruptions'); }} />
+          )}
+        </Modal>
+      )}
       {scenario && (
         <Report
           actions={actions}
@@ -490,6 +534,11 @@ function Workspace({ page, show, logout }: { page: Page; show: (p: Page) => void
       {dialog === 'alerts' && (
         <Modal title="Notifications" close={close}>
           {!alerts && <p className="muted">You’re all caught up.</p>}
+          {requests > 0 && (
+            <button className="text-btn" onClick={openPass}>
+              {requests} guest assistance {requests === 1 ? 'request' : 'requests'} <ArrowRight />
+            </button>
+          )}
           {analysis && (
             <div className="callout stack-small">
               <b>{disruptionName[analysis.disruption.type]}</b>

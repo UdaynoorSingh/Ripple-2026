@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { History, ChevronRight, ShieldCheck, Clock3, ArrowRight } from 'lucide-react';
-import { api, stamp, money } from '../lib/api';
+import { History, ChevronRight, ShieldCheck, Download, FileSpreadsheet } from 'lucide-react';
+import { api, request, stamp, money } from '../lib/api';
 import type { Actions, Check, State, Version, EventPlan } from '../lib/types';
-import { Modal, Checks, Badge } from './Shared';
+import { Modal, Checks } from './Shared';
+import { Schedule } from './Schedule';
 function compare(previous: EventPlan, current: EventPlan) {
   const result: string[][] = [];
   const fields = [
@@ -28,6 +29,11 @@ function compare(previous: EventPlan, current: EventPlan) {
         String(current[key]) || 'None',
       ]);
   }
+  for (const task of previous.timeline_tasks || []) {
+    const next = current.timeline_tasks?.find(t => t.id === task.id);
+    const when = (t: typeof task) => t.start_time + (t.day_offset ? ' +' + t.day_offset + 'd' : '');
+    if (next && when(next) !== when(task)) result.push([task.title, when(task), when(next)]);
+  }
   for (const id of new Set([...previous.nodes, ...current.nodes].map((n) => n.id))) {
     const display = (e: EventPlan) => {
       const n = e.nodes.find((n) => n.id === id);
@@ -44,7 +50,8 @@ function compare(previous: EventPlan, current: EventPlan) {
   }
   return result;
 }
-export default function Timeline({ state, busy, setState, run, notify }: Actions) {
+export default function Timeline(actions: Actions) {
+  const { state, busy, setState, run, notify } = actions;
   const [target, setTarget] = useState<Version>();
   const [checks, validate] = useState<Check[]>();
   const [against, setAgainst] = useState(state.version);
@@ -67,49 +74,59 @@ export default function Timeline({ state, busy, setState, run, notify }: Actions
         close();
       } else validate(response.checks);
     });
-  const tasks = state.event.timeline_tasks || [];
-  const pendingShifts =
-    state.analysis?.plans.find((p) => p.eligible)?.diffs?.timeline_shifts || [];
-
+  const downloadManifest = (id: string, filename: string, format: 'json' | 'csv') =>
+    run(async () => {
+      const blob = await (await request('/manifests/' + encodeURIComponent(id) + '?format=' + format)).blob();
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = format === 'csv' ? filename.replace(/\.json$/, '.csv') : filename;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    });
+  const manifests = state.manifests || [];
   return (
     <>
-      {tasks.length > 0 && (
+      <Schedule key={state.version} {...actions} />
+      {manifests.length > 0 && (
         <section className="card">
           <div className="panel-title">
             <div>
-              <h2>Ceremony dependency timeline</h2>
+              <h2>Exported seating &amp; shuttle manifests</h2>
               <p className="muted mt-1">
-                Coupled tasks propagate delays automatically along dependency edges.
+                Generated on plan approval (S3 in AWS mode, local disk in local mode).
               </p>
             </div>
-            <Clock3 />
+            <FileSpreadsheet />
           </div>
           <div className="row-list">
-            {tasks.map((task) => {
-              const shift = pendingShifts.find((s) => s.id === task.id);
-              const badgeStatus = shift ? 'warning' : task.status;
-              return (
-                <div key={task.id}>
-                  <span className="avatar">{task.start_time}</span>
-                  <div className="grow">
-                    <b>{task.title}</b>
-                    <p className="muted">
-                      {task.duration_min} min ·{' '}
-                      {task.depends_on.length
-                        ? 'Depends on: ' + task.depends_on.join(', ')
-                        : 'Root arrival cue'}
-                    </p>
-                    {shift && (
-                      <p className="mt-1 flex items-center gap-1" style={{ color: '#915509' }}>
-                        Pending shift: {shift.before_time} <ArrowRight size={13} />{' '}
-                        <b>{shift.after_time} IST</b> (+{shift.shift_min}m)
-                      </p>
-                    )}
-                  </div>
-                  <Badge status={badgeStatus} />
+            {manifests.slice().reverse().map((m) => (
+              <div key={m.id}>
+                <div className="grow">
+                  <b>{m.name}</b>
+                  <p className="muted">
+                    {stamp(m.createdAt)} · {Math.ceil(m.size / 1024)} KB
+                  </p>
                 </div>
-              );
-            })}
+                <div className="actions">
+                  <button
+                    type="button"
+                    className="btn compact"
+                    disabled={busy}
+                    onClick={() => downloadManifest(m.id, m.name, 'csv')}
+                  >
+                    <Download /> CSV
+                  </button>
+                  <button
+                    type="button"
+                    className="btn compact"
+                    disabled={busy}
+                    onClick={() => downloadManifest(m.id, m.name, 'json')}
+                  >
+                    <Download /> JSON
+                  </button>
+                </div>
+              </div>
+            ))}
           </div>
         </section>
       )}
@@ -209,8 +226,8 @@ export default function Timeline({ state, busy, setState, run, notify }: Actions
           {target.version !== state.version && (
             <>
               <p className="callout">
-                Restoring creates a new version, clears active reports and keeps your remaining budget,
-                time, resource availability and access constraints. Previous spending is not refunded.
+                Restoring creates a new version and clears active reports. Check-ins, assistance requests,
+                current temperature, remaining budget, time and resource limits stay in effect.
               </p>
               {checks && <Checks checks={checks} />}
               <button

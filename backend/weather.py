@@ -40,6 +40,8 @@ def demo_weather():
     """An explicit winter rehearsal scenario. Never substitute it for a failed request."""
     return {
         "temperature": 11,
+        "dew_point_2m": 9,
+        "relative_humidity_2m": 88,
         "rain": 20,
         "description": "Winter fog advisory",
         "location": "Udaipur, Rajasthan",
@@ -51,14 +53,14 @@ def demo_weather():
 
 def is_stale(forecast: dict | None, max_age_minutes: int = 45) -> bool:
     """Return True when a weather snapshot is missing or older than max_age_minutes."""
-    if not forecast or not forecast.get("updatedAt"):
+    if not forecast or forecast.get("stale") or not forecast.get("updatedAt"):
         return True
     try:
         updated = datetime.fromisoformat(forecast["updatedAt"])
         if updated.tzinfo is None:
             updated = updated.replace(tzinfo=timezone.utc)
         return (datetime.now(timezone.utc) - updated) > timedelta(minutes=max_age_minutes)
-    except ValueError:
+    except (TypeError, ValueError):
         return True
 
 
@@ -121,7 +123,7 @@ def fetch_weather(event: dict) -> dict:
         hourly = _get(
             FORECAST, latitude=place["latitude"], longitude=place["longitude"],
             timezone="Asia/Kolkata", forecast_days=min(days + 2, 16),
-            hourly="temperature_2m,precipitation_probability,weather_code",
+            hourly="temperature_2m,precipitation_probability,weather_code,dew_point_2m,relative_humidity_2m",
         )["hourly"]
         times = hourly["time"]
         index = times.index(start.strftime("%Y-%m-%dT%H:00"))
@@ -132,7 +134,19 @@ def fetch_weather(event: dict) -> dict:
         description = next((label for group, label in CONDITIONS if codes & group), "Forecast available")
         if rain >= 60 and codes <= {0, 1, 2, 3}:
             description = "Precipitation likely"
+        # A partial response can still support the existing rain forecast. Do
+        # not pass invented dew points or humidity off as live measurements.
+        moisture = {}
+        for name, low, high in (("dew_point_2m", -100, 65), ("relative_humidity_2m", 0, 100)):
+            try:
+                value = hourly[name][index]
+                _measure(value, low, high)
+                moisture[name] = value
+            except (KeyError, IndexError, TypeError, WeatherError):
+                continue
         return {
+            **moisture,
+            "temperature_2m": hourly["temperature_2m"][index],
             "temperature": temperature, "rain": rain, "description": description,
             "location": ", ".join(filter(None, (place["name"], place.get("admin1")))),
             "source": "live", "updatedAt": _timestamp(), "stale": False,

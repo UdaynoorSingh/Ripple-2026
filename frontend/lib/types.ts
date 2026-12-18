@@ -46,6 +46,7 @@ export type TimelineTask = {
   title: string;
   node_id: string;
   start_time: string;
+  day_offset?: number;
   duration_min: number;
   depends_on: string[];
   status: 'ok' | 'warning' | 'critical' | 'resolved';
@@ -97,6 +98,7 @@ export type Disruption = {
     | 'budget'
     | 'custom';
   nodeId?: string;
+  taskId?: string;
   amount?: number;
   note?: string;
 };
@@ -142,6 +144,8 @@ export type ShuttleUpdate = {
 };
 
 export type PlanDiffs = {
+  new_guests?: number;
+  outdoor_after?: number;
   guests_moved_count: number;
   guests_moved_sample: GuestMoveDiff[];
   unchanged_guests: number;
@@ -149,6 +153,8 @@ export type PlanDiffs = {
   timeline_shifts: TimelineShift[];
   shuttle_updates: ShuttleUpdate[];
   exclude_pairs_verified: number;
+  heater_kw?: number;
+  available_kw?: number;
   elderly_wheelchair_indoor: number;
 };
 
@@ -165,9 +171,37 @@ export type StakeholderPacket = {
   node_id: string;
   channel: string;
   message: string;
+  en: string;
+  hi: string;
+};
+
+export type CouncilStep = {
+  runtime?: string;
+  duration_ms?: number;
+  agent: 'Forecaster' | 'Optimizer' | 'Comms';
+  step: number;
+  tool: string;
+  summary: string;
+  timestamp: string;
+  source: 'bedrock' | 'local';
+  advice?: string;
+};
+
+type Range = { low: number; high: number };
+export type Risk = {
+  source: 'open-meteo-live' | 'offline-fallback';
+  is_stale: boolean;
+  last_updated: string | null;
+  data_age_minutes: number | null;
+  temperature_c: number;
+  scenario_override: boolean;
+  zones: Record<string, Range & { thermal_risk_score: number; occupied: number }>;
+  arrival_legs: Record<string, Range & { fog_delay_probability: number }>;
+  flags: { target: string; level: HealthStatus; score: number }[];
 };
 
 export type AgentTriage = {
+  tool_calls?: number;
   source: string;
   sdk: string;
   executive_summary: string;
@@ -178,6 +212,14 @@ export type AgentTriage = {
 export type Check = { name: string; passed: boolean; detail: string };
 
 export type Plan = {
+  plan_variant?: 'min_churn' | 'zero_cold_risk';
+  moved_guests?: number;
+  unchanged_guests?: number;
+  delay_minutes?: number;
+  comfort_score?: number;
+  cost_impact?: number;
+  stakeholder_packets?: StakeholderPacket[];
+  guest_packets?: { guest_id: string; name: string; en: string; hi: string }[];
   id: string;
   title: string;
   summary: string;
@@ -196,6 +238,10 @@ export type Plan = {
 };
 
 export type Analysis = {
+  ml_risk?: Risk;
+  council_trace?: CouncilStep[];
+  incident?: { guest_delta: number; delay_minutes: number; timeline_node?: string;
+    vendor?: string; zone?: string; arrival_leg?: string; types: string[] };
   planId?: string;
   disruption: Disruption;
   event: EventPlan;
@@ -267,7 +313,7 @@ export type GuestPass = {
   shuttle_wave: string;
   shuttle_time: string;
   fog_buffer_min: number;
-  ceremony_schedule: { id: string; title: string; start_time: string; status: string }[];
+  ceremony_schedule: { id: string; title: string; start_time: string; day_offset?: number; status: string }[];
   checked_in: boolean;
   needs_assistance: boolean;
   alert_reason: string;
@@ -287,6 +333,7 @@ export type Weather = {
 export type Attachment = { id: string; name: string; size: number; createdAt: string };
 
 export type State = {
+  ml_risk?: Risk;
   sourceAvailable?: boolean;
   event: EventPlan;
   revision: number;
@@ -317,6 +364,9 @@ export type Actions = {
   go: (page: Page) => void;
   report: (simulate?: boolean, disruption?: Disruption) => void;
   triggerWinter: (disruption: Disruption) => void;
+  submitIncident: (text: string) => void;
+  publishPreview: (preview: Analysis, variant?: string) => void;
+  openPass: () => void;
   busy: boolean;
   run: (request: () => Promise<void>) => Promise<void>;
   notify: (text: string) => void;

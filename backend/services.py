@@ -24,13 +24,23 @@ FILE_TYPES = {
 }
 
 
-def notify(subject, message):
+def notify(subject, message, roles=None):
     """Publish a generic or plan-level alert to the shared SNS topic in AWS mode."""
     if storage.cloud() and os.getenv("RIPPLE_TOPIC_ARN"):
+        kwargs = {
+            "TopicArn": os.environ["RIPPLE_TOPIC_ARN"],
+            "Subject": subject[:100],
+            "Message": message,
+        }
+        if roles:
+            kwargs["MessageAttributes"] = {
+                "affectedRoles": {
+                    "DataType": "String.Array",
+                    "StringValue": json.dumps(sorted(set(roles))),
+                }
+            }
         try:
-            storage.client("sns").publish(
-                TopicArn=os.environ["RIPPLE_TOPIC_ARN"], Subject=subject[:100], Message=message,
-            )
+            storage.client("sns").publish(**kwargs)
         except AWS_ERRORS:
             logger.warning("SNS notification failed (%s)", subject)
 
@@ -46,7 +56,7 @@ def plan(event, disruption):
         if response.get("status") == "SUCCEEDED":
             return json.loads(response["output"])
         logger.warning("Recovery workflow returned %s", response.get("status"))
-    except (AWS_ERRORS, KeyError):
+    except (*AWS_ERRORS, KeyError):
         logger.warning("Recovery workflow unavailable")
     result = engine.analyze(event, disruption, use_bedrock=False)
     result["message"] = "AWS workflow unavailable. These alternatives use local planning rules."
@@ -76,9 +86,11 @@ def start_approval_flow(key: str, plan_id: str, analysis: dict) -> str | None:
         return None
 
 
-def complete_approval_flow(plan_id: str, result_summary: dict) -> bool:
+def complete_approval_flow(plan_id: str, result_summary: dict, legacy_id=None, organiser_key=None) -> bool:
     """Resume the paused Step Functions execution via SendTaskSuccess."""
-    token = storage.pop_task_token(plan_id)
+    token = storage.pop_task_token(plan_id, organiser_key)
+    if not token and legacy_id and legacy_id != plan_id:
+        token = storage.pop_task_token(legacy_id, organiser_key)
     if not token:
         return False
     if not storage.cloud():
@@ -91,6 +103,27 @@ def complete_approval_flow(plan_id: str, result_summary: dict) -> bool:
         return True
     except AWS_ERRORS:
         logger.warning("Step Functions SendTaskSuccess failed (%s)", plan_id)
+        return False
+
+
+def fail_approval_flow(plan_id: str, reason: str, legacy_id=None, organiser_key=None) -> bool:
+    """Close a superseded or dismissed Step Functions .waitForTaskToken gate cleanly."""
+    token = storage.pop_task_token(plan_id, organiser_key)
+    if not token and legacy_id and legacy_id != plan_id:
+        token = storage.pop_task_token(legacy_id, organiser_key)
+    if not token:
+        return False
+    if not storage.cloud():
+        return True
+    try:
+        storage.client("stepfunctions").send_task_failure(
+            taskToken=token,
+            error="SupersededOrDismissed",
+            cause=reason[:256],
+        )
+        return True
+    except AWS_ERRORS:
+        logger.warning("Step Functions SendTaskFailure failed (%s)", plan_id)
         return False
 
 
@@ -118,6 +151,19 @@ def export_manifest(key: str, plan_id: str, state: dict, approved_plan: dict) ->
         "shuttles": event.get("shuttles", []),
         "timeline_tasks": event.get("timeline_tasks", []),
         "guests_count": len(event.get("guests_manifest", [])),
+        "guests": [
+            {
+                "id": g["id"],
+                "name": g["name"],
+                "zone_id": g["zone_id"],
+                "table_id": g["table_id"],
+                "shuttle_wave": g["shuttle_wave"],
+                "elderly": g.get("elderly", False),
+                "wheelchair": g.get("wheelchair", False),
+                "vip": g.get("vip", False),
+            }
+            for g in event.get("guests_manifest", [])
+        ],
         "diffs": approved_plan.get("diffs", {}),
     }
     raw = json.dumps(manifest, ensure_ascii=False, indent=2).encode()
@@ -142,6 +188,49 @@ def export_manifest(key: str, plan_id: str, state: dict, approved_plan: dict) ->
         "size": len(raw),
         "createdAt": now(),
     }
+
+
+def download_manifest(key: str, state: dict, identifier: str, fmt: str = "json"):
+    """Retrieve an exported seating/shuttle manifest as JSON or CSV."""
+    import csv
+    import io
+
+    item = next(
+        (m for m in state.get("manifests", []) if m["id"] == identifier or m["name"] == identifier),
+        None,
+    )
+    if item is None:
+        raise HTTPException(404, "Manifest not found.")
+    if storage.cloud() and os.getenv("RIPPLE_BUCKET"):
+        response = storage.client("s3").get_object(
+            Bucket=os.environ["RIPPLE_BUCKET"], Key=f"{key}/manifests/{item['name']}"
+        )
+        raw = response["Body"].read()
+    else:
+        path = storage.db_path().parent / "manifests" / item["name"]
+        if not path.is_file():
+            raise HTTPException(404, "Manifest file is missing from local storage.")
+        raw = path.read_bytes()
+    if fmt == "csv":
+        parsed = json.loads(raw)
+        rows = parsed.get("guests") or state["event"].get("guests_manifest", [])
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["guest_id", "name", "zone_id", "table_id", "shuttle_wave", "elderly", "wheelchair", "vip"])
+        for g in rows:
+            writer.writerow([
+                g.get("id", ""),
+                g.get("name", ""),
+                g.get("zone_id", ""),
+                g.get("table_id", ""),
+                g.get("shuttle_wave", ""),
+                bool(g.get("elderly")),
+                bool(g.get("wheelchair")),
+                bool(g.get("vip")),
+            ])
+        csv_name = item["name"].removesuffix(".json") + ".csv"
+        return csv_name, buf.getvalue().encode("utf-8"), "text/csv; charset=utf-8"
+    return item["name"], raw, "application/json"
 
 
 def refresh(key, event_state, revision):

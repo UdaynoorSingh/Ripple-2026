@@ -1,6 +1,8 @@
 """Scoped guest access. The database never stores a usable bearer token."""
 
+from datetime import datetime
 import hashlib
+import hmac
 import re
 import secrets
 
@@ -16,6 +18,38 @@ TOKEN = re.compile(r"([0-9a-f]{64})\.([A-Za-z0-9_-]{43})")
 
 def digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _signature(state, key, guest_id, expires):
+    nonce = state.get("_pass_revocations", {}).get(guest_id, "")
+    data = f"guest-pass/v1|{key}|{guest_id}|{expires}|{nonce}"
+    return hmac.new(bytes.fromhex(state["_pass_secret"]), data.encode(), hashlib.sha256).hexdigest()
+
+
+def guest_token(key, state, guest_id):
+    """Only an authenticated organiser may mint a guest-scoped cloud pass."""
+    expiry = deadline(state["event"])
+    if expiry <= now():
+        raise HTTPException(410, "The event has ended. Check its date before issuing a pass.")
+    expires = int(datetime.fromisoformat(expiry).timestamp())
+    signature = _signature(state, key, guest_id, expires)
+    return f"{key}.{expires}.{signature}"
+
+
+def read_guest(token, guest_id):
+    """Use a signed workspace reference. Do not scan for a default event."""
+    invalid = HTTPException(404, "This pass is invalid or expired. Ask the organiser for a new link.")
+    match = re.fullmatch(r"([0-9a-f]{64})\.([0-9]{1,11})\.([0-9a-f]{64})", token)
+    if not match:
+        raise invalid
+    key, expires, signature = match.groups()
+    if int(expires) <= datetime.fromisoformat(now()).timestamp():
+        raise invalid
+    state, revision = storage.get(key)
+    if (not state or not state.get("_pass_secret") or deadline(state["event"]) <= now()
+            or not hmac.compare_digest(signature, _signature(state, key, guest_id, expires))):
+        raise invalid
+    return key, state, revision
 
 
 def issue(key, state, revision, identifier, revoke=False):
@@ -81,7 +115,8 @@ def respond(token, reply):
         return view(state, person)
     if sum(item["version"] == reply.version for item in history) >= 20:
         raise HTTPException(429, "Response limit reached for this version. Contact your organiser.")
-    if reply.status == "issue":
+    if reply.status == "issue" and not state.get("analysis"):
+        # Always log the issue, but don't discard a pending organiser decision.
         # A public link can trigger bounded deterministic replanning, never a
         # model call. The organiser can request further options from Bedrock.
         disruption = {"type": "vendor", "nodeId": person["nodeId"], "note": reply.note}

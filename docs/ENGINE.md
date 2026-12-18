@@ -1,23 +1,22 @@
 # How Ripple makes a recovery decision
 
-The sample wedding has 500 guests, a 550-seat lawn, a 350-seat hall, ₹60,000 left for disruptions and 180 minutes to prepare. These values are editable. The venue catalogue, equipment, prices and timings are illustrative and require confirmation before real use.
+The sample wedding has 300 guests, 300 heated seats and 180 outdoor seats. Of those guests, 120 start outdoors. The reserve is ₹1,20,000 and the preparation window is 180 minutes. The price list is illustrative.
 
-## Walkthrough
+## Winter council
 
-Report heavy rain on the original wedding. The venue becomes critical. NetworkX follows its outgoing edges into seating, catering, decor and transport, then visits their dependent arrangements. Seating is also critical because the hall is too small. Eleven other arrangements need review. A disconnected custom node stays unchanged.
+1. The Forecaster uses the current Open-Meteo snapshot or an explicit fallback. A logistic estimate combines temperature, dew-point spread, relative humidity, local pickup hour and a route offset. A repeated leg uses its highest wave estimate. Thermal scores use indoor exposure, heater density and proportions of older guests and wheelchair users. A score of 40 or higher is Amber and 70 or higher is Red. Empty zones still show potential risk but do not generate warnings.
+2. The Optimizer solves two strategies from the same projected event. Minimum-Churn moves only guests who require reassignment. Zero-Cold-Risk attempts heated seating for everybody with a single optional 60-seat Annex-C. A strategy name is an objective, not a guarantee. The solver blocks insufficient resources, inaccessible routes, excess capacity and invalid dependencies. It prioritises available exit tables without displacing occupants.
+3. Comms compares the full seat and shuttle manifest, drafts English and Hindi notices for affected people and records assignments on approval. A changed schedule also appears on the pass. The shared SNS topic receives a plan-level notice. Individual guest messages are never published to that shared topic.
 
-With all demo resources available, the local planner produces these results.
+The probability coefficients are assumptions. The 90% bands apply ±1.645 assumed standard deviations to the logit before transforming back to the score scale. Missing measurements widen the model ranges. Historic outcomes are needed to assess calibration. The comfort score is 100 minus guest-weighted thermal risk after seating. Moves include new seats. Delay is the largest ceremony shift and setup minutes are tracked separately.
 
-| Strategy | Capacity | Cost | Setup | Decision |
-| --- | ---: | ---: | ---: | --- |
-| Indoor relocation | 350 | ₹35,000 | 90 min | Blocked, 150 guests lack seats |
-| Waterproof tents | 550 | ₹55,000 | 120 min | Eligible with tents and a generator |
-| Split venues | 600 | ₹25,000 | 60 min | Eligible with an annex and shuttles |
-| Hall B with annex | 550 | ₹48,000 | 105 min | Revised indoor plan, eligible with extra seating and the annex |
+Locally, the council runs four deterministic Strands SDK tool calls in sequence. It forecasts once, solves twice and drafts communications once. Python compares the outcomes. The trace records the actual runtime and duration for each call. In AWS mode, three optional Bedrock advisers use separate role prompts and read-only tools. The solver controls eligibility and costs. Local mode makes no Bedrock calls. A fresh temperature below 8°C activates the heating rule even if humidity is missing. The comparison uses the unrounded measurement before converting to the event’s integer temperature.
 
-Approve **Split venues**. Ripple assigns 250 guests to Hall B and 250 to the pavilion. The organiser has ₹35,000 left. The catering link displays the revised location, a 17:00 setup time and two extra counters. The catering team's response belongs to the new event version.
+## Example
 
-## Where the decisions happen
+On a fresh event, report “caterer van stuck 40 min, 15 early guests”. Dinner moves from 19:00 to 19:40. The 30-minute gap after dinner absorbs part of the delay, so departure moves from 21:00 to 21:10. The 15 new arrivals get two vans. The original five pickups stay unchanged.
+
+## Legacy catalogue and approval flow
 
 1. **Project the disruption.** `_impact` in [engine.py](../backend/engine.py) copies the event. It updates guest counts, start times, budget or vendor availability as appropriate. A directed edge means the target depends on the source. Ripple visits each reachable arrangement once in the results, even when multiple paths reach it. The builder rejects cycles and missing endpoints.
 2. **Generate alternatives.** The local planner uses three strategies per scenario. On AWS, a Step Functions Express workflow calls the planner Lambda twice. In the first task, `PlanRecovery`, Amazon Bedrock Converse chooses packages, ranks the strategies and writes a brief for each one. A parallel setup package can trade ₹7,500 and a backup crew for a shorter setup. User-entered notes, names, custom labels, contact details and vendor links stay out of the model prompt.
@@ -40,9 +39,9 @@ Approve **Split venues**. Ripple assigns 250 guests to Hall B and 250 to the pav
 
 ## Assumptions and limits
 
-- An event has one current pending disruption. A new report replaces it. Apply or dismiss one report before planning the next. Custom scenarios follow the selected arrangement's dependencies and offer general coordination options. Free text provides context to the organiser.
+- An event has one pending report. Quick scenarios are previews. When a pending report exists, typed and structured incidents also open as previews. Publishing one prompts for confirmation before replacing the pending report. Custom scenarios follow the selected arrangement's dependencies. The incident bar parses text into operational changes.
 - The time window is a planning input. It does not count down automatically. Cost and risk estimates come from a fixed rate card. Orders, payments, travel safety and access checks still require human confirmation. A resolved node means its revised assignment was approved. Vendor acceptance is tracked separately.
-- Restoring a version rechecks its layout against the larger of historical and current attendance. The restored snapshot keeps current budget, time window, resource availability, vendor outages and accessibility. Restoring assignments assumes no additional fee or setup time and does not refund recovery spend. Check weather and the actual venue again before restoring.
+- Restoring a version checks the historical seating as recorded, including temperature, accessibility, table and transport limits. Current check-ins, help requests, available budget and other resource constraints carry forward. A restore is blocked if it would remove a checked-in guest or anyone waiting for help. Restoring assumes no additional fee or setup time. Confirm actual conditions at the venue.
 - Custom edges influence reachability. The demo does not infer equipment quantities, travel times or arbitrary scheduling constraints from a graph label.
 - Each model response must contain recognised package IDs and short summaries. Missing access, timeouts or malformed responses trigger a labelled local fallback. Generated briefs are advisory. The server computes the actual vendor instructions and all validation outcomes.
 - Run `python -m pytest backend/tests/test_engine.py` from the project root with development dependencies installed. The tests use a stub for Bedrock. See [AWS deployment](AWS.md) for live service verification.

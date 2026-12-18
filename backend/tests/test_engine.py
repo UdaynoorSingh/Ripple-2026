@@ -236,3 +236,14 @@ def test_untrusted_model_answers_use_local_fallback(event, monkeypatch, reply):
     assert result["source"] == "local"
     assert "Bedrock" in result["message"]
     assert failed_checks(by_id(result, "hall")) == {"Capacity"}
+
+
+def test_heater_power_load_constraint_blocks_insufficient_supply(event):
+    event["power_kw"] = 25
+    result = engine.analyze(event, {"type": "cold_wave", "amount": 5})
+    plan = by_id(result, "indoor_relocate")
+    assert plan["eligible"] is False
+    assert "Dependencies" in failed_checks(plan)
+    assert any("Heater power load" in v for v in plan["violations"])
+    assert plan["diffs"]["heater_kw"] == 36
+    assert plan["diffs"]["available_kw"] == 25

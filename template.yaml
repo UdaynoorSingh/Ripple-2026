@@ -183,13 +183,15 @@ Resources:
               Action: sns:Publish
               Resource: !Ref Notifications
             - Effect: Allow
-              Action: [states:StartSyncExecution, states:StartExecution, states:SendTaskSuccess]
+              Action: [states:StartSyncExecution, states:StartExecution, states:SendTaskSuccess, states:SendTaskFailure]
               Resource:
                 - !Ref RecoveryWorkflow
                 - !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${AWS::StackName}-approval-flow'
             - Effect: Allow
-              Action: bedrock:InvokeModel
-              Resource: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}'
+              Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+              Resource:
+                - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}'
+                - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*'
       Events:
         OrganiserRead:
           Type: HttpApi
@@ -267,8 +269,10 @@ Resources:
       Policies:
         - Statement:
             - Effect: Allow
-              Action: bedrock:InvokeModel
-              Resource: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}'
+              Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+              Resource:
+                - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}'
+                - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*'
 
   RecoveryWorkflow:
     Type: AWS::Serverless::StateMachine

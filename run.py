@@ -51,7 +51,7 @@ def main():
     if args.rebuild or not (FRONTEND / "out" / "index.html").is_file():
         build_web()
     python = prepare_python()
-    env = {**os.environ, "RIPPLE_MODE": "local"}
+    env = {**os.environ, "APP_MODE": "local", "RIPPLE_MODE": "local"}
     env.pop("AWS_LAMBDA_FUNCTION_NAME", None)
     print(f"Open http://127.0.0.1:{args.port} once the server is ready. Press Ctrl+C to stop.", flush=True)
     subprocess.run(

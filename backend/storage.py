@@ -164,7 +164,7 @@ def save_task_token(plan_id: str, organiser_key: str, task_token: str):
         )
 
 
-def pop_task_token(plan_id: str) -> str | None:
+def pop_task_token(plan_id: str, organiser_key=None) -> str | None:
     """Retrieve and consume a stored Step Functions taskToken if present."""
     item_id = f"TASK#{plan_id}"
     if cloud():
@@ -175,12 +175,16 @@ def pop_task_token(plan_id: str) -> str | None:
         if not item:
             return None
         data = json.loads(zlib.decompress(item["payload"]["B"]))
+        if organiser_key and data["organiserKey"] != organiser_key:
+            return None
         db.delete_item(TableName=os.environ["RIPPLE_TABLE"], Key={"id": {"S": item_id}})
         return data.get("taskToken")
     with database() as conn:
         row = conn.execute("SELECT payload FROM events WHERE id=?", (item_id,)).fetchone()
         if not row:
             return None
-        conn.execute("DELETE FROM events WHERE id=?", (item_id,))
         data = json.loads(zlib.decompress(row[0]))
+        if organiser_key and data["organiserKey"] != organiser_key:
+            return None
+        conn.execute("DELETE FROM events WHERE id=?", (item_id,))
         return data.get("taskToken")

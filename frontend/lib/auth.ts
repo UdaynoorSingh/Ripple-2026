@@ -132,7 +132,7 @@ async function refreshAccess(session: Session) {
       (error.name === 'NotAuthorizedException' || error.message === expired)
     ) {
       if (readSession()?.refresh === session.refresh) sessionStorage.removeItem(storageKey);
-      throw new Error(expired);
+      throw new Error(expired, { cause: error });
     }
     throw error;
   }
