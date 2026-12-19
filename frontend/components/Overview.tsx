@@ -33,38 +33,118 @@ type Recognizer = {
   stop: () => void;
   abort: () => void;
   lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  maxAlternatives: number;
   onresult: (event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
-  onerror: () => void;
+  onerror: (event: { error?: string }) => void;
   onend: () => void;
 };
-type VoiceWindow = Window & { SpeechRecognition?: new () => Recognizer; webkitSpeechRecognition?: new () => Recognizer };
+type SpeechCtor = new () => Recognizer;
+type VoiceWindow = Window & { SpeechRecognition?: SpeechCtor; webkitSpeechRecognition?: SpeechCtor };
+
+function voiceErrorMessage(code?: string) {
+  switch (code) {
+    case 'not-allowed':
+    case 'service-not-allowed':
+      return 'Microphone access denied. Allow mic permission in your browser site settings and try again.';
+    case 'no-speech':
+      return 'No speech detected. Check your microphone and try speaking again.';
+    case 'audio-capture':
+      return 'No microphone detected. Connect or enable a microphone and try again.';
+    case 'network':
+      return 'Speech service unreachable. Check your internet connection (Brave blocks browser speech APIs; use Chrome or Edge).';
+    case 'language-not-supported':
+      return 'Indian English speech pack is unavailable. Retrying with default browser language…';
+    default:
+      return code
+        ? `Voice input unavailable (${code}). Type the incident above.`
+        : 'Voice input is unavailable. Type the incident above.';
+  }
+}
+
+function getSpeechCtor(): SpeechCtor | undefined {
+  if (typeof window === 'undefined') return undefined;
+  const browser = window as VoiceWindow;
+  return browser.SpeechRecognition || browser.webkitSpeechRecognition;
+}
 
 function IncidentBar({ triggerWinter, submitIncident, busy, state }: Actions) {
   const [text, setText] = useState('');
   const [listening, listen] = useState(false);
-  const [voiceError, setError] = useState(false);
+  const [voiceError, setError] = useState('');
+  const [voiceReady, setVoiceReady] = useState(false);
   const mic = useRef<Recognizer | null>(null);
-  const browser = typeof window === 'undefined' ? undefined : window as VoiceWindow;
-  const Speech = browser?.SpeechRecognition || browser?.webkitSpeechRecognition;
-  useEffect(() => () => mic.current?.abort(), []);
-  const record = () => {
-    if (!Speech) return;
-    if (listening) return mic.current?.stop();
+  const retriedLang = useRef(false);
+
+  useEffect(() => {
+    setVoiceReady(Boolean(getSpeechCtor()));
+    return () => {
+      mic.current?.abort();
+      mic.current = null;
+    };
+  }, []);
+
+  const startListening = (lang: string) => {
+    const Speech = getSpeechCtor();
+    if (!Speech) {
+      setError('Voice input is not supported in this browser. Use Chrome or Edge, or type the incident above.');
+      return;
+    }
     try {
       const recognizer = new Speech();
       mic.current = recognizer;
-      recognizer.lang = 'en-IN';
-      recognizer.onresult = (event) => setText(event.results[0][0].transcript.slice(0, 500));
-      recognizer.onend = () => listen(false);
-      recognizer.onerror = () => { listen(false); setError(true); };
-      setError(false);
+      recognizer.lang = lang;
+      recognizer.continuous = false;
+      recognizer.interimResults = true;
+      recognizer.maxAlternatives = 1;
+      recognizer.onresult = (event) => {
+        let transcript = '';
+        for (let i = 0; i < event.results.length; i++) {
+          transcript += event.results[i][0].transcript;
+        }
+        setText(transcript.trim().slice(0, 500));
+        setError('');
+      };
+      recognizer.onend = () => {
+        mic.current = null;
+        listen(false);
+      };
+      recognizer.onerror = (event) => {
+        const code = event?.error;
+        if (code === 'aborted') {
+          listen(false);
+          return;
+        }
+        if (code === 'language-not-supported' && !retriedLang.current) {
+          retriedLang.current = true;
+          mic.current = null;
+          startListening(navigator.language || 'en-US');
+          return;
+        }
+        mic.current = null;
+        listen(false);
+        setError(voiceErrorMessage(code));
+      };
+      setError('');
       listen(true);
       recognizer.start();
     } catch {
+      mic.current = null;
       listen(false);
-      setError(true);
+      setError('Could not start the microphone. Check browser permissions and try again.');
     }
   };
+
+  const record = () => {
+    if (listening) {
+      mic.current?.stop();
+      return;
+    }
+    retriedLang.current = false;
+    startListening('en-IN');
+  };
+
   return (
     <section className="card incident-bar">
       <div className="incident-label">
@@ -75,18 +155,20 @@ function IncidentBar({ triggerWinter, submitIncident, busy, state }: Actions) {
         <div className="incident-input">
           <MessageSquareText size={19} />
           <input id="incident-text" aria-label="Describe an incident" value={text} required maxLength={500}
-            placeholder={listening ? 'Listening…' : 'Caterer van stuck 40 min, 15 early guests…'}
+            placeholder={listening ? 'Listening… speak now' : 'Caterer van stuck 40 min, 15 early guests…'}
             onChange={(e) => setText(e.target.value)} />
-          {Speech && <button type="button" className="icon-btn" aria-label={listening ? 'Stop listening' : 'Dictate incident'}
+          <button type="button" className="icon-btn"
+            aria-label={listening ? 'Stop listening' : 'Dictate incident'}
+            title={voiceReady ? (listening ? 'Stop listening' : 'Speak incident') : 'Voice input requires Chrome or Edge'}
             aria-pressed={listening} disabled={busy} onClick={record}>
             {listening ? <MicOff /> : <Mic />}
-          </button>}
+          </button>
         </div>
         <button type="submit" className="btn primary" disabled={busy || !text.trim() || listening}>
           Analyse <ArrowRight />
         </button>
       </form>
-      {voiceError && <p className="muted" role="status">Voice input is unavailable. Type the incident above.</p>}
+      {voiceError && <p className="muted" role="status">{voiceError}</p>}
       <div className="winter-bar">
         <span className="muted">Quick tests</span>
         <button className="trigger-btn" disabled={busy} aria-label="Simulate Fog Delay (Train +115m)"
